@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package whisper;
+
+message WhisperResult {
+  message WhisperSegment {
+    double start = 1;
+    double duration = 2;
+    string text = 3;
+  }
+  // The embedded sentence vectors of the article.
+  repeated WhisperSegment segments = 1;
+}
