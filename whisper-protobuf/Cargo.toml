@@ -1,0 +1,14 @@
+[package]
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+name = "whisper-protobuf"
+description.workspace = true
+license.workspace = true
+
+[dependencies]
+prost = { workspace = true }
+
+
+[build-dependencies]
+prost-build = { workspace = true }
