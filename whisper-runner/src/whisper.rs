@@ -21,9 +21,9 @@ use candle_transformers::models::whisper::{
     TRANSLATE_TOKEN,
 };
 use candle_wrapper::{models::token_id, whisper::WhisperWrapper};
-use clap::ValueEnum;
+// use clap::ValueEnum;
 use rand::{distributions::Distribution, SeedableRng};
-use serde::{Deserialize, Serialize};
+// use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 use whisper_lib::whisper::{
     segment::{DecodingResult, Segment},

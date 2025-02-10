@@ -20,7 +20,7 @@ use whisper_lib::whisper::{
     Task,
 };
 use whisper_protobuf::protobuf::whisper::{
-    whisper_result::WhisperSegment, WhisperArg, WhisperOperation, WhisperResult,
+    whisper_result::WhisperSegment, WhisperArg, WhisperResult, WhisperSetting,
 };
 
 use crate::runner::WhisperParams;
@@ -65,7 +65,7 @@ impl WhisperRunnerPlugin {
             model: Some(Arc::new(RwLock::new(model))),
         })
     }
-    pub fn load_from(&mut self, conf: WhisperOperation) -> Result<Self> {
+    pub fn load_from(&mut self, conf: WhisperSetting) -> Result<Self> {
         let model = WhisperRunModel::new_from(&WhisperLoaderImpl::new(
             conf.use_cpu,
             conf.quantized,
@@ -108,7 +108,7 @@ impl PluginRunner for WhisperRunnerPlugin {
         String::from("Whisper")
     }
     fn load(&mut self, operation: Vec<u8>) -> Result<()> {
-        let operation = whisper_protobuf::protobuf::whisper::WhisperOperation::decode(
+        let operation = whisper_protobuf::protobuf::whisper::WhisperSetting::decode(
             &mut Cursor::new(operation),
         )
         .map_err(|e| anyhow!("decode error: {}", e))?;
@@ -126,8 +126,8 @@ impl PluginRunner for WhisperRunnerPlugin {
         )?)));
         Ok(())
     }
-    fn operation_proto(&self) -> String {
-        include_str!("../../whisper-protobuf/protobuf/whisper/whisper_operation.proto").to_string()
+    fn runner_settings_proto(&self) -> String {
+        include_str!("../../whisper-protobuf/protobuf/whisper/whisper_setting.proto").to_string()
     }
     fn job_args_proto(&self) -> String {
         include_str!("../../whisper-protobuf/protobuf/whisper/url_arg.proto").to_string()
