@@ -12,19 +12,19 @@
 // #[cfg(feature = "mkl")]
 // extern crate intel_mkl_src;
 
-use anyhow::{anyhow, Error as E, Result};
-use candle_core::{Device, IndexOp, Tensor};
-use candle_nn::ops::softmax;
-use candle_transformers::models::whisper::{
-    EOT_TOKEN, NO_SPEECH_TOKENS, NO_TIMESTAMPS_TOKEN, SOT_TOKEN, TEMPERATURES, TRANSCRIBE_TOKEN,
-    TRANSLATE_TOKEN,
-};
-use candle_wrapper::{models::token_id, whisper::WhisperWrapper};
+// use anyhow::{anyhow, Error as E, Result};
+// use candle_core::{Device, IndexOp, Tensor};
+// use candle_nn::ops::softmax;
+// use candle_transformers::models::whisper::{
+//     EOT_TOKEN, NO_SPEECH_TOKENS, NO_TIMESTAMPS_TOKEN, SOT_TOKEN, TEMPERATURES, TRANSCRIBE_TOKEN,
+//     TRANSLATE_TOKEN,
+// };
+// use candle_wrapper::{models::token_id, whisper::WhisperWrapper};
 use clap::ValueEnum;
-use rand::{distributions::Distribution, SeedableRng};
-use segment::{DecodingResult, Segment};
+// use rand::{distributions::Distribution, SeedableRng};
+// use segment::{DecodingResult, Segment};
 use serde::{Deserialize, Serialize};
-use tokenizers::Tokenizer;
+// use tokenizers::Tokenizer;
 
 pub mod audio;
 pub mod model;
@@ -33,10 +33,10 @@ pub mod segment;
 
 // Audio parameters.
 pub const CHUNK_LENGTH: usize = candle_transformers::models::whisper::CHUNK_LENGTH; // seconds
-const SAMPLE_RATE: usize = candle_transformers::models::whisper::SAMPLE_RATE;
-const HOP_LENGTH: usize = candle_transformers::models::whisper::HOP_LENGTH;
-const N_SAMPLES: usize = candle_transformers::models::whisper::N_SAMPLES;
-const N_FRAMES: usize = candle_transformers::models::whisper::N_FRAMES;
+// const SAMPLE_RATE: usize = candle_transformers::models::whisper::SAMPLE_RATE;
+// const HOP_LENGTH: usize = candle_transformers::models::whisper::HOP_LENGTH;
+// const N_SAMPLES: usize = candle_transformers::models::whisper::N_SAMPLES;
+// const N_FRAMES: usize = candle_transformers::models::whisper::N_FRAMES;
 
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize, PartialEq)]
 pub enum Task {
