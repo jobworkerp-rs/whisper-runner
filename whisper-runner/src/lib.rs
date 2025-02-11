@@ -138,11 +138,6 @@ impl PluginRunner for WhisperRunnerPlugin {
                 .to_string(),
         )
     }
-    // if true, use job result of before job, else use job args from request
-    fn use_job_result(&self) -> bool {
-        false
-    }
-
     fn run(&mut self, arg: Vec<u8>) -> Result<Vec<Vec<u8>>> {
         if let Some(m) = self.model.clone() {
             // let args = serde_json::from_slice::<WhisperArgs>(&arg)?;
