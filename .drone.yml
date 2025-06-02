@@ -1,0 +1,166 @@
+kind: pipeline
+#type: kubernetes
+type: docker
+name: pullreq
+
+steps:
+  - name: submodules
+    image: gitea.toris.dev/servers/drone-git-ssh:0.0.5
+    commands:
+      - git submodule update --init --recursive
+
+  - name: test
+    image: gitea.toris.dev/servers/rust-gpu-build:20250602
+    environment:
+      TEST_REDIS_URL: redis://redis:6379
+      TEST_MYSQL_URL: mysql://mysql:mysql@db:3306/test
+      TEST_POSTGRES_URL: postgres://postgres:postgres@postgres:5432/test
+    volumes:
+      - name: cargo_git
+        path: /usr/local/cargo/git
+      - name: cargo_registry
+        path: /usr/local/cargo/registry
+      - name: apt_cache
+        path: /var/cache/apt
+    commands:
+#      - rustup target add x86_64-unknown-linux-musl
+      - cargo clean
+      - cargo build --release --features cuda # --features cudnn
+      - cargo test --release --features cuda -- --test-threads=1
+#services:
+#  - name: redis
+#    image: redis
+#  - name: postgres
+#    image: pgvector/pgvector:pg17
+#    container_name: postgres-pgvector
+#    environment:
+#      POSTGRES_USER: 'postgres'
+#      POSTGRES_PASSWORD: 'postgres'
+#      POSTGRES_DB: 'test'
+#  - name: db
+#    image: mariadb:10.9
+#    environment:
+#      MYSQL_USER: mysql
+#      MYSQL_PASSWORD: mysql
+#      MYSQL_DATABASE: test
+#      MYSQL_ROOT_PASSWORD: ""
+#      MYSQL_ALLOW_EMPTY_PASSWORD: yes
+#      MYSQL_ROOT_HOST: "0.0.0.0"
+
+volumes:
+- name: cargo_git
+  host:
+    path: /var/lib/drone/tmp/cargo/git
+- name: cargo_registry
+  host:
+    path: /var/lib/drone/tmp/cargo/registry
+- name: apt_cache
+  host:
+    path: /var/lib/drone/tmp/cache/apt
+
+trigger:
+  branch:
+    - main
+  event:
+    - pull_request
+
+---
+kind: pipeline
+type: docker
+name: main_merge
+
+steps:
+  - name: submodules
+    image: gitea.toris.dev/servers/drone-git-ssh:0.0.5
+    commands:
+      - git submodule update --init --recursive
+
+  - name: test
+    image: gitea.toris.dev/servers/rust-gpu-build:20250602
+    environment:
+      TEST_REDIS_URL: redis://redis:6379
+      TEST_MYSQL_URL: mysql://mysql:mysql@db:3306/test
+      TEST_POSTGRES_URL: postgres://postgres:postgres@postgres:5432/test
+      CARGO_HOME: /usr/local/cargo
+    volumes:
+      - name: cargo_git
+        path: /usr/local/cargo/git
+      - name: cargo_registry
+        path: /usr/local/cargo/registry
+      - name: apt_cache
+        path: /var/cache/apt
+    commands:
+#      - rustup target add x86_64-unknown-linux-musl
+      - cargo clean
+      - cargo build --release --features cuda #--features cudnn --target=x86_64-unknown-linux-musl
+      - cargo test --release --features cuda -- --test-threads=1 #--features cudnn --target=x86_64-unknown-linux-musl -- --test-threads=1
+
+  - name: tagging
+    image: gitea.toris.dev/servers/drone-git-ssh:0.0.5
+    commands:
+      - TAG_VERSION=$(git show --no-patch --no-notes --pretty='%ci' HEAD | sed -e 's/^\(\w\+\)\-\(\w\+\)\-\(\w\+\)\s\(\w\+\):\(\w\+\):\(\w\+\).*$/\1\2\3_\4\5\6/')
+      - REPO=$(git remote get-url origin | sed -e 's/^https:\\/\\/gitea/git@gitea-ssh/' | sed -e 's/\(.*\)\\/\(.*\)\\/\(.*\)/\1:\2\\/\3/')
+      - git remote set-url origin $REPO
+      - git tag $TAG_VERSION
+      - git push origin --tags
+
+  # for jobworkerp plugin
+  - name: publish_plugin
+    image: gitea.toris.dev/servers/drone-git-ssh:0.0.5
+    commands:
+    - git config --global http.postBuffer 157286400
+    - git config --global http.version HTTP/1.1
+    - git clone --depth 1 ssh://git@gitea-ssh.toris.dev/jobworkerp-rs/jobworkerp-plugins.git
+    - cd jobworkerp-plugins
+    - git lfs install
+    - git lfs pull
+    - git checkout origin/main -- ./VERSION
+    - git reset --soft origin/main
+    #- cp ../target/x86_64-unknown-linux-musl/release/lib*.so runner/
+    - cp ../target/release/lib*.so runner/
+    - git add .
+    - test 0 -eq $(git diff --staged | wc -l) && exit
+    - echo ${DRONE_TAG} > VERSION
+    - git add ./VERSION
+    - git commit -m "Publish plugin ${DRONE_TAG}"
+    - git push origin main
+    - git tag ${DRONE_TAG}
+    - git push origin --tags
+#services:
+#  - name: redis
+#    image: redis
+#  - name: postgres
+#    image: pgvector/pgvector:pg17
+#    environment:
+#      POSTGRES_USER: 'postgres'
+#      POSTGRES_PASSWORD: 'postgres'
+#      POSTGRES_DB: 'test'
+#  - name: db
+#    image: mariadb:10.9
+#    environment:
+#      MYSQL_USER: mysql
+#      MYSQL_PASSWORD: mysql
+#      MYSQL_DATABASE: test
+#      MYSQL_ROOT_PASSWORD: ""
+#      MYSQL_ALLOW_EMPTY_PASSWORD: yes
+#      MYSQL_ROOT_HOST: "0.0.0.0"
+
+
+volumes:
+- name: cargo_git
+  host:
+    path: /var/lib/drone/tmp/cargo/git
+- name: cargo_registry
+  host:
+    path: /var/lib/drone/tmp/cargo/registry
+- name: apt_cache
+  host:
+    path: /var/lib/drone/tmp/cache/apt
+
+
+trigger:
+  branch:
+    - main
+  event:
+    - push
+

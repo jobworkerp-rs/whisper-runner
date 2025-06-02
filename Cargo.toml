@@ -30,19 +30,23 @@ command-utils = { git = "https://github.com/sutr-app/command-utils.git", branch 
 anyhow = { version = "1", features = ["backtrace"] }
 async-trait = "0.1"
 base64 = "0.22"
-bincode = "1"
+bincode = "2"
 byteorder = "1"
 bytes = "1"
-candle-core = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" }
-candle-datasets = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" }
-candle-nn = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" }
-candle-transformers = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" } # "accelerate" for mac
+#candle-core = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" }
+#candle-datasets = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" }
+#candle-nn = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" }
+#candle-transformers = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" } # "accelerate" for mac
+candle-core = { version = "0.9" }
+candle-datasets = { version = "0.9" }
+candle-nn = { version = "0.9" }
+candle-transformers = { version = "0.9" }       # "accelerate" for mac
 clap = { version = "4", features = ["derive"] }
 debug_stub_derive = "0.3"
 dotenvy = "0.15"
 envy = "0.4"
 # TODO: Switch back to the official gemm implementation once it has caught up.
-hf-hub = { version = "0.3", features = ["tokio"] }
+hf-hub = { version = "0.4", features = ["tokio"] }
 hound = "3"
 image = { version = "0.25", default-features = false, features = [
     "jpeg",
@@ -59,19 +63,19 @@ rand = "0.8"
 regex = "1"
 reqwest = "0.12"
 rubato = "0.16"
-safetensors = "0.4"
+safetensors = "0.5"
 scopeguard = "1"
 serde = { version = "1", features = ["derive"] }
 serde_plain = "1"
 serde_json = "1"
-strum_macros = "0.26"
+strum_macros = "0.27"
 symphonia = { version = "0.5" }
 tempfile = "3.8"
-thiserror = "1"
-tokenizers = { version = "0.20", features = ["onig"] }
+thiserror = "2"
+tokenizers = { version = "0.21", features = ["onig"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-chrome = "0.7"
 tracing-subscriber = "0.3"
 url = "2"
-zip = { version = "2", default-features = false }
+zip = { version = "4", default-features = false }
