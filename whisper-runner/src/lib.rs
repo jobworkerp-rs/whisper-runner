@@ -9,6 +9,7 @@ use prost::Message;
 use runner::WhisperRunModel;
 use std::{
     alloc::System,
+    collections::HashMap,
     fs::File,
     io::Cursor,
     path::PathBuf,
@@ -138,31 +139,37 @@ impl PluginRunner for WhisperRunnerPlugin {
                 .to_string(),
         )
     }
-    fn run(&mut self, arg: Vec<u8>) -> Result<Vec<Vec<u8>>> {
-        if let Some(m) = self.model.clone() {
-            // let args = serde_json::from_slice::<WhisperArgs>(&arg)?;
-            let args = WhisperArg::decode(&mut Cursor::new(arg))
-                .map_err(|e| anyhow!("decode error: {}", e))?;
+    fn run(
+        &mut self,
+        arg: Vec<u8>,
+        metadata: HashMap<String, String>,
+    ) -> (Result<Vec<u8>>, HashMap<String, String>) {
+        let res =
+            || {
+                if let Some(m) = self.model.clone() {
+                    // let args = serde_json::from_slice::<WhisperArgs>(&arg)?;
+                    let args = WhisperArg::decode(arg.as_slice())
+                        .map_err(|e| anyhow!("decode error: {}", e))?;
 
-            let start = std::time::Instant::now();
-            // for async function
-            let model = m.clone();
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(async move {
-                    let (_tmp_dir, path) = if args.url.trim().starts_with("http") {
-                        tracing::info!("download file from url: {}", &args.url);
-                        self.get_temp_file(&args.url).await?
-                    } else {
-                        tracing::info!("decode file: {}", &args.url);
-                        (TempDir::new()?, PathBuf::from(&args.url))
-                    };
-                    let language = match args.lang() {
+                    let start = std::time::Instant::now();
+                    // for async function
+                    let model = m.clone();
+                    tokio::runtime::Runtime::new()
+                        .unwrap()
+                        .block_on(async move {
+                            let (_tmp_dir, path) = if args.url.trim().starts_with("http") {
+                                tracing::info!("download file from url: {}", &args.url);
+                                self.get_temp_file(&args.url).await?
+                            } else {
+                                tracing::info!("decode file: {}", &args.url);
+                                (TempDir::new()?, PathBuf::from(&args.url))
+                            };
+                            let language = match args.lang() {
                         whisper_protobuf::protobuf::whisper::whisper_arg::Language::Auto => None,
                         l => Some(l.as_str_name().to_uppercase().to_string()),
                     };
 
-                    let task = match args.task() {
+                            let task = match args.task() {
                         whisper_protobuf::protobuf::whisper::whisper_arg::Task::Transcribe => {
                             Task::Transcribe
                         } // default
@@ -171,41 +178,51 @@ impl PluginRunner for WhisperRunnerPlugin {
                         }
                     };
 
-                    let params = WhisperParams {
-                        seed: args.seed.unwrap_or(rand::random::<u64>()),
-                        language,
-                        task,
-                        timestamps: args.timestamps,
-                        n_tracks: args.n_tracks.unwrap_or(0) as usize,
-                    };
-                    let segs = model
-                        .write()
-                        .map_err(|e| anyhow!("failed to lock model: {}", e))?
-                        .decode_file(path.to_string_lossy().as_ref(), params)?;
-                    tracing::info!(
-                        "END OF WhisperRunner: elapsed seconds: {}",
-                        start.elapsed().as_secs_f64()
-                    );
-                    let bin = WhisperResult {
-                        segments: segs
-                            .into_iter()
-                            .map(|s| WhisperSegment {
-                                start: s.start,
-                                duration: s.duration,
-                                text: s.dr.text,
-                            })
-                            .collect(),
-                    };
-                    let mut buf = Vec::with_capacity(bin.encoded_len());
-                    bin.encode(&mut buf).unwrap();
-                    Ok(vec![buf])
-                })
-        } else {
-            Err(anyhow!("model is not loaded"))
-        }
+                            let params = WhisperParams {
+                                seed: args.seed.unwrap_or(rand::random::<u64>()),
+                                language,
+                                task,
+                                timestamps: args.timestamps,
+                                n_tracks: args.n_tracks.unwrap_or(0) as usize,
+                            };
+                            let segs = model
+                                .write()
+                                .map_err(|e| anyhow!("failed to lock model: {}", e))?
+                                .decode_file(path.to_string_lossy().as_ref(), params)?;
+                            tracing::info!(
+                                "END OF WhisperRunner: elapsed seconds: {}",
+                                start.elapsed().as_secs_f64()
+                            );
+                            let bin = WhisperResult {
+                                segments: segs
+                                    .into_iter()
+                                    .map(|s| WhisperSegment {
+                                        start: s.start,
+                                        duration: s.duration,
+                                        text: s.dr.text,
+                                    })
+                                    .collect(),
+                            };
+                            let mut buf = Vec::with_capacity(bin.encoded_len());
+                            bin.encode(&mut buf).unwrap();
+                            Ok(buf)
+                        })
+                } else {
+                    Err(anyhow!("model is not loaded"))
+                }
+            };
+        (res(), metadata)
     }
     fn cancel(&mut self) -> bool {
         tracing::warn!("WhisperRunner cancel: not implemented!");
+        false
+    }
+
+    fn description(&self) -> String {
+        "speech recognition".to_string()
+    }
+
+    fn is_canceled(&self) -> bool {
         false
     }
 }

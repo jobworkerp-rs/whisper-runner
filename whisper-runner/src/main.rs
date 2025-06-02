@@ -1,8 +1,7 @@
-use std::{io::Cursor, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use command_utils::util::{option::FlatMap as OptionFlatMap, result::FlatMap};
 use jobworkerp_client::plugins::PluginRunner;
 use prost::Message;
 use serde::Deserialize;
@@ -93,7 +92,7 @@ fn decode_file(
 ) -> Result<Vec<WhisperSegment>> {
     let mut runner = WhisperRunnerPlugin::new_by_env()?;
     let lang = lang
-        .flat_map(|l| whisper_protobuf::protobuf::whisper::whisper_arg::Language::from_str_name(l))
+        .and_then(|l| whisper_protobuf::protobuf::whisper::whisper_arg::Language::from_str_name(l))
         .unwrap_or(whisper_protobuf::protobuf::whisper::whisper_arg::Language::Auto);
     let req = WhisperArg {
         url: path.to_owned(),
@@ -106,16 +105,12 @@ fn decode_file(
     let mut buf = Vec::with_capacity(req.encoded_len());
     req.encode(&mut buf).unwrap();
 
-    let result = runner.run(buf)?;
-    if let Some(res) = result.first() {
-        let res = WhisperResult::decode(&mut Cursor::new(res))?.segments;
+    let result = runner.run(buf, HashMap::new()).0?;
+    let res = WhisperResult::decode(result.as_slice())?.segments;
 
-        tracing::debug!("result:len={},  data={:?}", res.len(), res);
+    tracing::debug!("result:len={},  data={:?}", res.len(), res);
 
-        Ok(res)
-    } else {
-        Ok(vec![])
-    }
+    Ok(res)
 }
 
 fn save_segs(segs: &Vec<WhisperSegment>, path: &String) -> Result<()> {
@@ -127,15 +122,15 @@ fn save_segs(segs: &Vec<WhisperSegment>, path: &String) -> Result<()> {
 
 fn vtt_filename_from_url_or_file_path(path: &String) -> String {
     let name = if path.starts_with("http") {
-        Url::parse(path).context("url parse").flat_map(|u| {
+        Url::parse(path).context("url parse").and_then(|u| {
             u.path_segments()
-                .flat_map(|s| s.last().map(|s| s.to_owned()))
+                .and_then(|s| s.last().map(|s| s.to_owned()))
                 .ok_or(anyhow!("cannot get path"))
         })
     } else {
         Ok(PathBuf::from(path)
             .file_name()
-            .flat_map(|s| s.to_str())
+            .and_then(|s| s.to_str())
             .map(|s| s.to_owned())
             .unwrap_or("output".to_owned()))
     }
