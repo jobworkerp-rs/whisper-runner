@@ -1,0 +1,99 @@
+name: Release Plugin
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build-and-publish:
+    name: Build and Publish
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    container: ${{ vars.BUILD_CONTAINER || '' }}
+
+    steps:
+      - name: Install Node.js and npm
+        if: vars.BUILD_CONTAINER != ''
+        run: |
+          apt-get update
+          apt-get install -y curl git-lfs
+          curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
+          apt-get install -y nodejs
+
+      - name: Setup CUDA environment
+        if: vars.CUDA_COMPUTE_CAP != ''
+        run: |
+          echo "NVIDIA_VISIBLE_DEVICES=all" >> $GITHUB_ENV
+          echo "NVIDIA_DRIVER_CAPABILITIES=compute,utility" >> $GITHUB_ENV
+          echo "CUDA_COMPUTE_CAP=${{ vars.CUDA_COMPUTE_CAP }}" >> $GITHUB_ENV
+          ln -sf /usr/lib/x86_64-linux-gnu/libcudnn.so.9 /usr/lib/x86_64-linux-gnu/libcudnn.so
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache cargo git
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-git-
+
+      - name: Cache target directory
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-target-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-
+
+      - name: Build
+        run: cargo build --release ${{ vars.CARGO_FEATURES && format('--features {0}', vars.CARGO_FEATURES) }}
+
+      - name: Run tests
+        run: |
+          cargo test --release ${{ vars.CARGO_FEATURES && format('--features {0}', vars.CARGO_FEATURES) }} -- --test-threads=1
+
+      - name: Generate tag
+        id: tag
+        run: |
+          TAG_VERSION=$(git show --no-patch --no-notes --pretty='%ci' HEAD | sed -e 's/^\([0-9]\+\)\-\([0-9]\+\)\-\([0-9]\+\)\s\([0-9]\+\):\([0-9]\+\):\([0-9]\+\).*$/\1\2\3_\4\5\6/')
+          echo "tag=$TAG_VERSION" >> $GITHUB_OUTPUT
+          echo "Generated tag: $TAG_VERSION"
+
+      - name: Rename artifacts
+        id: artifacts
+        run: |
+          SUFFIX="${{ vars.ASSET_SUFFIX }}"
+          mkdir -p artifacts
+          for f in target/release/lib*.so; do
+            base=$(basename "$f" .so)
+            dest="artifacts/${base}${SUFFIX}.so"
+            cp "$f" "$dest"
+            echo "Copied: $f -> $dest"
+          done
+
+      - name: Publish to GitHub Release
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          REPO="${{ vars.GH_RELEASE_REPO || github.repository }}"
+          gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "Build $TAG" 2>/dev/null || true
+          gh release upload "$TAG" artifacts/*.so --repo "$REPO" --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}

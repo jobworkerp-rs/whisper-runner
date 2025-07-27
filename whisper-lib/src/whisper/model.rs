@@ -37,10 +37,13 @@ pub enum WhichModel {
     Large,
     LargeV2,
     LargeV3,
+    LargeV3Turbo,
     #[value(name = "distil-medium.en")]
     DistilMediumEn,
     #[value(name = "distil-large-v2")]
     DistilLargeV2,
+    #[value(name = "distil-large-v3")]
+    DistilLargeV3,
 }
 impl From<String> for WhichModel {
     fn from(value: String) -> Self {
@@ -56,8 +59,10 @@ impl From<String> for WhichModel {
             "large" => Self::Large,
             "large-v2" => Self::LargeV2,
             "large-v3" => Self::LargeV3,
+            "large-v3-turbo" => Self::LargeV3Turbo,
             "distil-medium.en" => Self::DistilMediumEn,
             "distil-large-v2" => Self::DistilLargeV2,
+            "distil-large-v3" => Self::DistilLargeV3,
             _ => Self::LargeV3, // default
         }
     }
@@ -72,13 +77,13 @@ impl WhichModel {
             | Self::Medium
             | Self::Large
             | Self::LargeV2
-            | Self::LargeV3 => true,
-            Self::TinyEn
-            | Self::BaseEn
-            | Self::SmallEn
-            | Self::MediumEn
-            | Self::DistilMediumEn
-            | Self::DistilLargeV2 => false,
+            | Self::LargeV3
+            | Self::LargeV3Turbo
+            | Self::DistilLargeV2
+            | Self::DistilLargeV3 => true,
+            Self::TinyEn | Self::BaseEn | Self::SmallEn | Self::MediumEn | Self::DistilMediumEn => {
+                false
+            }
         }
     }
 
@@ -101,8 +106,10 @@ impl WhichModel {
                 Self::Large => Some(("openai/whisper-large", "refs/pr/36")),
                 Self::LargeV2 => Some(("openai/whisper-large-v2", "refs/pr/57")),
                 Self::LargeV3 => Some(("openai/whisper-large-v3", "main")),
+                Self::LargeV3Turbo => Some(("openai/whisper-large-v3-turbo", "main")),
                 Self::DistilMediumEn => Some(("distil-whisper/distil-medium.en", "main")),
                 Self::DistilLargeV2 => Some(("distil-whisper/distil-large-v2", "main")),
+                Self::DistilLargeV3 => Some(("distil-whisper/distil-large-v3", "main")),
             }
         }
     }

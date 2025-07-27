@@ -1,8 +1,9 @@
-// XXX not implemented (Whisper is not suitable for real-time processing)
 syntax = "proto3";
 
 package whisper;
 
+// PCM data input for Whisper transcription.
+// This message allows direct PCM audio data input without file I/O.
 message WhisperPCMArg {
   enum Language {
     AUTO = 0; // auto detect
@@ -112,19 +113,35 @@ message WhisperPCMArg {
     Translate = 1;
   }
 
-  // The pcm data of the voice to transcribe. (16000hz, 16bit int, mono)
+  // The raw PCM audio data to transcribe.
   bytes pcm = 1;
 
-  // language of the voice file.(Default: auto detect)
-  Language lang = 2;
+  // Sample rate of the input PCM data in Hz.
+  // Default: 16000 (Whisper's native sample rate)
+  // Common values: 8000, 16000, 22050, 44100, 48000
+  optional uint32 sample_rate = 2;
+
+  // Number of audio channels.
+  // Default: 1 (mono)
+  // If stereo (2), channels will be mixed to mono.
+  optional uint32 channels = 3;
+
+  // Bits per sample for the PCM data.
+  // Default: 16 (16-bit signed integer, little-endian)
+  // Supported: 16 (i16), 32 (f32)
+  optional uint32 bits_per_sample = 4;
+
+  // Language of the audio. (Default: auto detect)
+  Language lang = 5;
 
   // The seed to use when generating random samples.
-  optional uint64 seed = 3;
+  optional uint64 seed = 6;
 
-  /// Task, when no task is specified, the input tokens contain only the sot
-  /// token which can improve things when in no-timestamp mode.
-  Task task = 4;
+  // Task type: transcribe (same language) or translate (to English).
+  // When no task is specified, the input tokens contain only the sot
+  // token which can improve things when in no-timestamp mode.
+  Task task = 7;
 
-  // Timestamps mode.
-  bool timestamps = 5;
+  // Enable timestamps mode for segment-level timing.
+  bool timestamps = 8;
 }

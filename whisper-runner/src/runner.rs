@@ -1,4 +1,9 @@
-use crate::{audio::trans::AudioTensorProcessor, whisper::Decoder};
+use std::sync::Arc;
+
+use crate::{
+    audio::trans::{AudioTensorProcessor, MelTensorProvider, PcmTensorProcessor},
+    whisper::Decoder,
+};
 use anyhow::{anyhow, Result};
 use candle_core::Device;
 use candle_wrapper::{
@@ -35,7 +40,7 @@ pub struct WhisperRunModel {
 
     tokenizer: Tokenizer,
 
-    device: Device,
+    device: Arc<Device>,
     /// multilingual model or not
     pub is_multilingual: bool,
 }
@@ -55,7 +60,7 @@ impl WhisperRunModel {
         Ok(Self {
             model,
             tokenizer,
-            device: models.device,
+            device: Arc::new(models.device),
             is_multilingual: model_loader.model.is_multilingual(),
         })
     }
@@ -68,25 +73,66 @@ impl WhisperRunModel {
     ) -> Result<Vec<Segment>> {
         let buf_sec = crate::whisper::CHUNK_LENGTH as u64;
         let n_mels = self.model.config().num_mel_bins;
-        let processor =
-            AudioTensorProcessor::new_by_data(data, ext, buf_sec, n_mels, params.n_tracks)?;
-        self.decode(processor, params)
-    }
-
-    pub fn decode_file(&mut self, input_file: &str, params: WhisperParams) -> Result<Vec<Segment>> {
-        let n_mels = self.model.config().num_mel_bins;
-        let buf_sec = crate::whisper::CHUNK_LENGTH as u64;
-        let processor = AudioTensorProcessor::new_by_input(
-            input_file.to_owned(),
+        let processor = AudioTensorProcessor::new_by_data(
+            self.device.clone(),
+            data,
+            ext,
             buf_sec,
             n_mels,
             params.n_tracks,
         )?;
         self.decode(processor, params)
     }
+
+    pub fn decode_file(&mut self, input_file: &str, params: WhisperParams) -> Result<Vec<Segment>> {
+        let n_mels = self.model.config().num_mel_bins;
+        let buf_sec = crate::whisper::CHUNK_LENGTH as u64;
+        let mut processor = AudioTensorProcessor::new_by_input(
+            self.device.clone(),
+            input_file.to_owned(),
+            buf_sec,
+            n_mels,
+            params.n_tracks,
+        )?;
+        self.decode_with_provider(&mut processor, params)
+    }
+
     pub fn decode(
         &mut self,
         mut processor: AudioTensorProcessor,
+        params: WhisperParams,
+    ) -> Result<Vec<Segment>> {
+        self.decode_with_provider(&mut processor, params)
+    }
+
+    /// Decodes PCM audio data directly.
+    ///
+    /// # Arguments
+    /// * `pcm_data` - Mono f32 samples normalized to [-1.0, 1.0]
+    /// * `sample_rate` - Sample rate of the input PCM data
+    /// * `params` - Whisper decoding parameters
+    pub fn decode_pcm(
+        &mut self,
+        pcm_data: Vec<f32>,
+        sample_rate: usize,
+        params: WhisperParams,
+    ) -> Result<Vec<Segment>> {
+        let n_mels = self.model.config().num_mel_bins;
+        let chunk_length = crate::whisper::CHUNK_LENGTH;
+        let mut processor = PcmTensorProcessor::new(
+            self.device.clone(),
+            pcm_data,
+            sample_rate,
+            chunk_length,
+            n_mels,
+        )?;
+        self.decode_with_provider(&mut processor, params)
+    }
+
+    /// Internal method for decoding with any MelTensorProvider.
+    fn decode_with_provider(
+        &mut self,
+        processor: &mut dyn MelTensorProvider,
         params: WhisperParams,
     ) -> Result<Vec<Segment>> {
         let mel = processor.get_current_mel_tensor()?;
@@ -109,12 +155,12 @@ impl WhisperRunModel {
             self.model.clone(),
             self.tokenizer.clone(),
             params.seed,
-            &self.device,
+            self.device.clone(),
             language_token,
             params.task,
             params.timestamps,
         )?;
-        let segs = dc.run(&mut processor)?;
+        let segs = dc.run(processor)?;
         Ok(Self::merge_segs_with_ts(segs))
     }
 

@@ -4,7 +4,7 @@ version = "0.0.1"
 edition = "2021"
 
 [lib]
-crate-type = ["cdylib", "lib"]
+crate-type = ["dylib", "lib"]
 
 [[bin]]
 name = "whisper-test"
@@ -37,6 +37,7 @@ rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 rubato = { workspace = true }
+schemars = "1.0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 safetensors = { workspace = true }

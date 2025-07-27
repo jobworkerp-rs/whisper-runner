@@ -8,7 +8,8 @@ license.workspace = true
 
 [dependencies]
 prost = { workspace = true }
-
+serde = { workspace = true }
+schemars = "1.0.2"
 
 [build-dependencies]
 prost-build = { workspace = true }

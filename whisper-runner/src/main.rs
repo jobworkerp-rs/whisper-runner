@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use jobworkerp_client::plugins::PluginRunner;
+use jobworkerp_client::plugins::MultiMethodPluginRunner;
 use prost::Message;
 use serde::Deserialize;
 use url::Url;
@@ -105,7 +105,7 @@ fn decode_file(
     let mut buf = Vec::with_capacity(req.encoded_len());
     req.encode(&mut buf).unwrap();
 
-    let result = runner.run(buf, HashMap::new()).0?;
+    let result = runner.run(buf, HashMap::new(), Some("run_with_url")).0?;
     let res = WhisperResult::decode(result.as_slice())?.segments;
 
     tracing::debug!("result:len={},  data={:?}", res.len(), res);
