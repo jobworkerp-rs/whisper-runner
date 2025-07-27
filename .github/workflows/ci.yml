@@ -5,28 +5,37 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  NVIDIA_VISIBLE_DEVICES: all
+  NVIDIA_DRIVER_CAPABILITIES: compute,utility
+  CUDA_COMPUTE_CAP: "89"
+  DOCKER_DEFAULT_RUNTIME: nvidia
 
 jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    container: gitea.sutr.app/servers/rust-gpu-build:20250701
+
+    # if: github.event_name == 'pull_request'
     
     steps:
+    - name: Install Node.js and npm
+      run: |
+        apt-get update
+        apt-get install -y curl
+        curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
+        apt-get install -y nodejs
+    
     - name: Checkout code
       uses: actions/checkout@v4
       with:
         submodules: recursive
         token: ${{ secrets.GITHUB_TOKEN }}
-    
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        toolchain: stable
     
     - name: Cache cargo registry
       uses: actions/cache@v4
@@ -52,33 +61,37 @@ jobs:
         restore-keys: |
           ${{ runner.os }}-target-
     
-    - name: Install CUDA and cuDNN dependencies
-      run: |
-        wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.0-1_all.deb
-        sudo dpkg -i cuda-keyring_1.0-1_all.deb
-        sudo apt-get update
-        sudo apt-get install -y cuda-toolkit-12-9
-        # Install cuDNN
-        sudo apt-get install -y libcudnn9 libcudnn9-dev
-        echo "/usr/local/cuda/bin" >> $GITHUB_PATH
-        echo "CUDA_ROOT=/usr/local/cuda" >> $GITHUB_ENV
-        echo "LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
+    #- name: Clean cargo cache
+    #  run: cargo clean
     
-    - name: Clean cargo cache
-      run: cargo clean
+    #- name: Build with CUDA and cuDNN
+    #  run: cargo build --release --features cuda,cudnn
     
-    - name: Build with CUDA and cuDNN
-      run: cargo build --release --features cuda,cudnn
+    #- name: Set LD_LIBRARY_PATH for CUDA
+    #  run: echo "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
     
     - name: Run tests
-      run: cargo test --release --features cuda,cudnn -- --test-threads=1
+      run: |
+        #export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
+        cargo build --release --features cuda,cudnn
+        cargo test --release --features cuda,cudnn -- --test-threads=1
 
   build-and-publish:
     name: Build and Publish
     runs-on: ubuntu-latest
+    container: gitea.sutr.app/servers/rust-gpu-build:20250701
+
+    needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    
+
     steps:
+    - name: Install Node.js and npm
+      run: |
+        apt-get update
+        apt-get install -y curl
+        curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
+        apt-get install -y nodejs
+    
     - name: Checkout code
       uses: actions/checkout@v4
       with:
@@ -86,11 +99,6 @@ jobs:
         token: ${{ secrets.GITHUB_TOKEN }}
         fetch-depth: 0  # Need full history for tagging
     
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        toolchain: stable
-    
     - name: Cache cargo registry
       uses: actions/cache@v4
       with:
@@ -115,26 +123,20 @@ jobs:
         restore-keys: |
           ${{ runner.os }}-target-
     
-    - name: Install CUDA and cuDNN dependencies
-      run: |
-        wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.0-1_all.deb
-        sudo dpkg -i cuda-keyring_1.0-1_all.deb
-        sudo apt-get update
-        sudo apt-get install -y cuda-toolkit-12-9
-        # Install cuDNN
-        sudo apt-get install -y libcudnn9 libcudnn9-dev
-        echo "/usr/local/cuda/bin" >> $GITHUB_PATH
-        echo "CUDA_ROOT=/usr/local/cuda" >> $GITHUB_ENV
-        echo "LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
+    #- name: Clean cargo cache
+    #  run: cargo clean
     
-    - name: Clean cargo cache
-      run: cargo clean
+    #- name: Build with CUDA and cuDNN
+    #  run: cargo build --release --features cuda,cudnn
     
-    - name: Build with CUDA and cuDNN
-      run: cargo build --release --features cuda,cudnn
+    #- name: Set LD_LIBRARY_PATH for CUDA
+    #  run: echo "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
     
     - name: Run tests
-      run: cargo test --release --features cuda,cudnn -- --test-threads=1
+      run: |
+        #export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
+        cargo build --release --features cuda,cudnn
+        cargo test --release --features cuda,cudnn -- --test-threads=1
     
     - name: Generate tag
       id: tag
