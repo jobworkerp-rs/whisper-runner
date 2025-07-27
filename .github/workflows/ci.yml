@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  NVIDIA_VISIBLE_DEVICES: all
+  NVIDIA_DRIVER_CAPABILITIES: compute,utility
+  CUDA_COMPUTE_CAP: "89"
+  DOCKER_DEFAULT_RUNTIME: nvidia
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    container: gitea.sutr.app/servers/rust-gpu-build:20250701
+
+    if: github.event_name == 'pull_request'
+    
+    steps:
+    - name: Install Node.js and npm
+      run: |
+        apt-get update
+        apt-get install -y curl
+        curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
+        apt-get install -y nodejs
+    
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        token: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Cache cargo registry
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/registry
+        key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-registry-
+    
+    - name: Cache cargo git
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/git
+        key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-git-
+    
+    - name: Cache target directory
+      uses: actions/cache@v4
+      with:
+        path: target
+        key: ${{ runner.os }}-target-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-target-
+    
+    #- name: Clean cargo cache
+    #  run: cargo clean
+    
+    #- name: Build with CUDA and cuDNN
+    #  run: cargo build --release --features cuda,cudnn
+    
+    #- name: Set LD_LIBRARY_PATH for CUDA
+    #  run: echo "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
+    
+    - name: Run tests
+      run: |
+        #export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
+        cargo build --release --features cuda,cudnn
+        cargo test --release --features cuda,cudnn -- --test-threads=1

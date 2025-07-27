@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use crate::audio::input::AudioNormalizedDecoder;
-use whisper_lib::whisper::audio::{self, Float};
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
 use symphonia::core::io::MediaSource;
+use whisper_lib::whisper::audio::{self, Float};
 
 use super::resample::MyResampler;
 
@@ -23,7 +25,7 @@ static MEL_FILTERS128: once_cell::sync::Lazy<Vec<f32>> = once_cell::sync::Lazy::
 
 pub struct AudioTensorProcessor {
     pub audio_normalized_decoder: AudioNormalizedDecoder,
-    pub device: Device,
+    pub device: Arc<Device>,
     pub original_sample_rate: usize,
     pub n_mels: usize,
     mel_filters: &'static [f32],
@@ -37,6 +39,7 @@ impl AudioTensorProcessor {
     pub const HOP_LENGTH: usize = 160;
 
     pub fn new_by_data(
+        device: Arc<Device>,
         data: Box<dyn MediaSource>,
         ext: Option<&String>,
         buf_sec: u64,
@@ -44,20 +47,25 @@ impl AudioTensorProcessor {
         n_tracks: usize,
     ) -> Result<Self> {
         let audio = AudioNormalizedDecoder::new_by_data(data, ext, buf_sec, n_tracks)?;
-        Self::new(audio, buf_sec as usize, n_mels)
+        Self::new(device, audio, buf_sec as usize, n_mels)
     }
 
     pub fn new_by_input(
+        device: Arc<Device>,
         input: String,
         buf_sec: u64,
         n_mels: usize,
         n_tracks: usize,
     ) -> Result<Self> {
         let audio = AudioNormalizedDecoder::new(input, buf_sec, n_tracks)?;
-        Self::new(audio, buf_sec as usize, n_mels)
+        Self::new(device, audio, buf_sec as usize, n_mels)
     }
-    pub fn new(audio: AudioNormalizedDecoder, chunk_length: usize, n_mels: usize) -> Result<Self> {
-        let device = Device::cuda_if_available(0).context("no cuda device")?;
+    pub fn new(
+        device: Arc<Device>,
+        audio: AudioNormalizedDecoder,
+        chunk_length: usize,
+        n_mels: usize,
+    ) -> Result<Self> {
         let sample_rate = audio.spec.rate as usize; // 0 if not decoded yet
         let mel_filters = if n_mels == 128 {
             MEL_FILTERS128.as_slice() // v3

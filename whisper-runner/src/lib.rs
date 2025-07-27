@@ -213,7 +213,7 @@ impl PluginRunner for WhisperRunnerPlugin {
             };
         (res(), metadata)
     }
-    fn cancel(&mut self) -> bool {
+    fn cancel(&self) -> bool {
         tracing::warn!("WhisperRunner cancel: not implemented!");
         false
     }
