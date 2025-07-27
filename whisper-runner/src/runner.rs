@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{audio::trans::AudioTensorProcessor, whisper::Decoder};
 use anyhow::{anyhow, Result};
 use candle_core::Device;
@@ -35,7 +37,7 @@ pub struct WhisperRunModel {
 
     tokenizer: Tokenizer,
 
-    device: Device,
+    device: Arc<Device>,
     /// multilingual model or not
     pub is_multilingual: bool,
 }
@@ -55,7 +57,7 @@ impl WhisperRunModel {
         Ok(Self {
             model,
             tokenizer,
-            device: models.device,
+            device: Arc::new(models.device),
             is_multilingual: model_loader.model.is_multilingual(),
         })
     }
@@ -68,8 +70,14 @@ impl WhisperRunModel {
     ) -> Result<Vec<Segment>> {
         let buf_sec = crate::whisper::CHUNK_LENGTH as u64;
         let n_mels = self.model.config().num_mel_bins;
-        let processor =
-            AudioTensorProcessor::new_by_data(data, ext, buf_sec, n_mels, params.n_tracks)?;
+        let processor = AudioTensorProcessor::new_by_data(
+            self.device.clone(),
+            data,
+            ext,
+            buf_sec,
+            n_mels,
+            params.n_tracks,
+        )?;
         self.decode(processor, params)
     }
 
@@ -77,6 +85,7 @@ impl WhisperRunModel {
         let n_mels = self.model.config().num_mel_bins;
         let buf_sec = crate::whisper::CHUNK_LENGTH as u64;
         let processor = AudioTensorProcessor::new_by_input(
+            self.device.clone(),
             input_file.to_owned(),
             buf_sec,
             n_mels,
@@ -109,7 +118,7 @@ impl WhisperRunModel {
             self.model.clone(),
             self.tokenizer.clone(),
             params.seed,
-            &self.device,
+            self.device.clone(),
             language_token,
             params.task,
             params.timestamps,

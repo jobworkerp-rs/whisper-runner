@@ -1,0 +1,185 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        token: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: stable
+    
+    - name: Cache cargo registry
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/registry
+        key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-registry-
+    
+    - name: Cache cargo git
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/git
+        key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-git-
+    
+    - name: Cache target directory
+      uses: actions/cache@v4
+      with:
+        path: target
+        key: ${{ runner.os }}-target-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-target-
+    
+    - name: Install CUDA and cuDNN dependencies
+      run: |
+        wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.0-1_all.deb
+        sudo dpkg -i cuda-keyring_1.0-1_all.deb
+        sudo apt-get update
+        sudo apt-get install -y cuda-toolkit-12-9
+        # Install cuDNN
+        sudo apt-get install -y libcudnn9 libcudnn9-dev
+        echo "/usr/local/cuda/bin" >> $GITHUB_PATH
+        echo "CUDA_ROOT=/usr/local/cuda" >> $GITHUB_ENV
+        echo "LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
+    
+    - name: Clean cargo cache
+      run: cargo clean
+    
+    - name: Build with CUDA and cuDNN
+      run: cargo build --release --features cuda,cudnn
+    
+    - name: Run tests
+      run: cargo test --release --features cuda,cudnn -- --test-threads=1
+
+  build-and-publish:
+    name: Build and Publish
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        token: ${{ secrets.GITHUB_TOKEN }}
+        fetch-depth: 0  # Need full history for tagging
+    
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: stable
+    
+    - name: Cache cargo registry
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/registry
+        key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-registry-
+    
+    - name: Cache cargo git
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/git
+        key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-git-
+    
+    - name: Cache target directory
+      uses: actions/cache@v4
+      with:
+        path: target
+        key: ${{ runner.os }}-target-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-target-
+    
+    - name: Install CUDA and cuDNN dependencies
+      run: |
+        wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.0-1_all.deb
+        sudo dpkg -i cuda-keyring_1.0-1_all.deb
+        sudo apt-get update
+        sudo apt-get install -y cuda-toolkit-12-9
+        # Install cuDNN
+        sudo apt-get install -y libcudnn9 libcudnn9-dev
+        echo "/usr/local/cuda/bin" >> $GITHUB_PATH
+        echo "CUDA_ROOT=/usr/local/cuda" >> $GITHUB_ENV
+        echo "LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
+    
+    - name: Clean cargo cache
+      run: cargo clean
+    
+    - name: Build with CUDA and cuDNN
+      run: cargo build --release --features cuda,cudnn
+    
+    - name: Run tests
+      run: cargo test --release --features cuda,cudnn -- --test-threads=1
+    
+    - name: Generate tag
+      id: tag
+      run: |
+        TAG_VERSION=$(git show --no-patch --no-notes --pretty='%ci' HEAD | sed -e 's/^\([0-9]\+\)\-\([0-9]\+\)\-\([0-9]\+\)\s\([0-9]\+\):\([0-9]\+\):\([0-9]\+\).*$/\1\2\3_\4\5\6/')
+        echo "tag=$TAG_VERSION" >> $GITHUB_OUTPUT
+        echo "Generated tag: $TAG_VERSION"
+    
+    - name: Create and push tag
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git tag ${{ steps.tag.outputs.tag }}
+        git push origin ${{ steps.tag.outputs.tag }}
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Setup SSH for plugin repository
+      run: |
+        mkdir -p ~/.ssh
+        echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+        chmod 600 ~/.ssh/id_ed25519
+        ssh-keyscan -H gitea.sutr.app >> ~/.ssh/known_hosts
+
+    - name: Publish plugin
+      run: |
+        git config --global http.postBuffer 157286400
+        git config --global http.version HTTP/1.1
+        git clone --depth 1 git@gitea.sutr.app:jobworkerp-rs/jobworkerp-plugins.git
+        cd jobworkerp-plugins
+        git lfs install
+        git lfs pull
+        git checkout origin/main -- ./VERSION
+        git reset --soft origin/main
+        cp ../target/release/lib*.so runner/
+        git add .
+        if [ $(git diff --staged | wc -l) -eq 0 ]; then
+          echo "No changes to commit"
+          exit 0
+        fi
+        echo "${{ steps.tag.outputs.tag }}" > VERSION
+        git add ./VERSION
+        git commit -m "Publish plugin ${{ steps.tag.outputs.tag }}"
+        git push origin main
+        git tag ${{ steps.tag.outputs.tag }}
+        git push origin --tags
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

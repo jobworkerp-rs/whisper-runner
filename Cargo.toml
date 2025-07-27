@@ -37,6 +37,10 @@ bytes = "1"
 #candle-datasets = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" }
 #candle-nn = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" }
 #candle-transformers = { git = "https://github.com/huggingface/candle.git", rev = "2c25754281fb6672b9ebf84f6f6f5a5b12efe10d" } # "accelerate" for mac
+#candle-core = { git = "https://github.com/huggingface/candle.git", rev = "0224a749f0b2082f19831256ced6afe284c56457" }
+#candle-datasets = { git = "https://github.com/huggingface/candle.git", rev = "0224a749f0b2082f19831256ced6afe284c56457" }
+#candle-nn = { git = "https://github.com/huggingface/candle.git", rev = "0224a749f0b2082f19831256ced6afe284c56457" }
+#candle-transformers = { git = "https://github.com/huggingface/candle.git", rev = "0224a749f0b2082f19831256ced6afe284c56457" } # "accelerate" for mac
 candle-core = { version = "0.9" }
 candle-datasets = { version = "0.9" }
 candle-nn = { version = "0.9" }
@@ -63,7 +67,7 @@ rand = "0.8"
 regex = "1"
 reqwest = "0.12"
 rubato = "0.16"
-safetensors = "0.5"
+safetensors = "0.6"
 scopeguard = "1"
 serde = { version = "1", features = ["derive"] }
 serde_plain = "1"
