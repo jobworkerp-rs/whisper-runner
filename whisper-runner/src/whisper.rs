@@ -12,6 +12,8 @@
 // #[cfg(feature = "mkl")]
 // extern crate intel_mkl_src;
 
+use std::sync::Arc;
+
 use crate::audio::trans::AudioTensorProcessor;
 use anyhow::{anyhow, Error as E, Result};
 use candle_core::{Device, IndexOp, Tensor};
@@ -67,7 +69,7 @@ impl Decoder {
         model: WhisperWrapper,
         tokenizer: Tokenizer,
         seed: u64,
-        device: &Device,
+        device: Arc<Device>,
         language_token: Option<u32>,
         task: Task,
         timestamps: bool,
@@ -86,7 +88,7 @@ impl Decoder {
                 }
             })
             .collect();
-        let suppress_tokens = Tensor::new(suppress_tokens.as_slice(), device)?;
+        let suppress_tokens = Tensor::new(suppress_tokens.as_slice(), &device)?;
         let sot_token = token_id(&tokenizer, SOT_TOKEN)?;
         let transcribe_token = token_id(&tokenizer, TRANSCRIBE_TOKEN)?;
         let translate_token = token_id(&tokenizer, TRANSLATE_TOKEN)?;
