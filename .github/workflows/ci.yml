@@ -18,7 +18,7 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    container: gitea.sutr.app/servers/rust-gpu-build:20250701
+    container: gitea.sutr.app/servers/rust-gpu-build:main
 
     if: github.event_name == 'pull_request'
     
@@ -69,8 +69,10 @@ jobs:
     #- name: Set LD_LIBRARY_PATH for CUDA
     #  run: echo "LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
     
+    - name: Create cuDNN symlink
+      run: ln -sf /usr/lib/x86_64-linux-gnu/libcudnn.so.9 /usr/lib/x86_64-linux-gnu/libcudnn.so
+
     - name: Run tests
       run: |
-        #export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
         cargo build --release --features cuda,cudnn
         cargo test --release --features cuda,cudnn -- --test-threads=1

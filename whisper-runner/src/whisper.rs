@@ -14,7 +14,8 @@
 
 use std::sync::Arc;
 
-use crate::audio::trans::AudioTensorProcessor;
+use crate::audio::trans::MelTensorProvider;
+use crate::audio::{HOP_LENGTH, SAMPLE_RATE};
 use anyhow::{anyhow, Error as E, Result};
 use candle_core::{Device, IndexOp, Tensor};
 use candle_nn::ops::softmax;
@@ -24,7 +25,10 @@ use candle_transformers::models::whisper::{
 };
 use candle_wrapper::{models::token_id, whisper::WhisperWrapper};
 // use clap::ValueEnum;
-use rand::{distributions::Distribution, SeedableRng};
+use rand::{
+    distr::{weighted::WeightedIndex, Distribution},
+    SeedableRng,
+};
 // use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 use whisper_lib::whisper::{
@@ -34,8 +38,8 @@ use whisper_lib::whisper::{
 
 // Audio parameters. (same as whisper-lib)
 pub const CHUNK_LENGTH: usize = candle_transformers::models::whisper::CHUNK_LENGTH; // seconds
-const N_SAMPLES: usize = CHUNK_LENGTH * AudioTensorProcessor::SAMPLE_RATE;
-const N_FRAMES: usize = N_SAMPLES / AudioTensorProcessor::HOP_LENGTH;
+const N_SAMPLES: usize = CHUNK_LENGTH * SAMPLE_RATE;
+const N_FRAMES: usize = N_SAMPLES / HOP_LENGTH;
 
 // #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize, PartialEq)]
 // pub enum Task {
@@ -169,7 +173,7 @@ impl Decoder {
             let next_token = if t > 0f64 {
                 let prs = softmax(&(&logits / t)?, 0)?;
                 let logits_v: Vec<f32> = prs.to_vec1()?;
-                let distr = rand::distributions::WeightedIndex::new(&logits_v)?;
+                let distr = WeightedIndex::new(&logits_v)?;
                 distr.sample(&mut self.rng) as u32
             } else {
                 let logits_v: Vec<f32> = logits.to_vec1()?;
@@ -229,10 +233,9 @@ impl Decoder {
         ))
     }
 
-    // TODO use whisper-lib
-    pub fn run(&mut self, processor: &mut AudioTensorProcessor) -> Result<Vec<Segment>> {
+    /// Runs transcription on audio data provided by the MelTensorProvider.
+    pub fn run(&mut self, processor: &mut dyn MelTensorProvider) -> Result<Vec<Segment>> {
         let mut segments = vec![];
-        let sample_rate = AudioTensorProcessor::SAMPLE_RATE;
 
         // set first tensor
         let mut buffer = Some(processor.get_current_mel_tensor()?);
@@ -246,11 +249,10 @@ impl Decoder {
             // 1 tensor loop (1buffer size: usually 30 sec)
             // (shift audio buffer as same as 1 buffer size, so  iterate current frames first buffer only (not whole))
             // while seek < content_frames {
-            let time_offset = (seek * AudioTensorProcessor::HOP_LENGTH) as f64 / sample_rate as f64;
+            let time_offset = (seek * HOP_LENGTH) as f64 / SAMPLE_RATE as f64;
             let segment_size = usize::min(content_frames - seek, N_FRAMES);
             let mel_segment = tensor.narrow(2, seek, segment_size)?;
-            let segment_duration =
-                (segment_size * AudioTensorProcessor::HOP_LENGTH) as f64 / sample_rate as f64;
+            let segment_duration = (segment_size * HOP_LENGTH) as f64 / SAMPLE_RATE as f64;
             let dr = self.decode_with_fallback(&mel_segment)?;
 
             if dr.no_speech_prob > Self::NO_SPEECH_THRESHOLD
