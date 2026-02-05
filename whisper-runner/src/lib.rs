@@ -278,7 +278,7 @@ impl WhisperRunnerPlugin {
             let language =
                 match args.lang() {
                     whisper_protobuf::protobuf::whisper::whisper_arg::Language::Auto => None,
-                    l => Some(l.as_str_name().to_uppercase().to_string()),
+                    l => Some(l.as_str_name().to_lowercase().to_string()),
                 };
 
             let task = match args.task() {
@@ -338,7 +338,7 @@ impl WhisperRunnerPlugin {
 
         let language = match args.lang() {
             whisper_pcm_arg::Language::Auto => None,
-            l => Some(l.as_str_name().to_uppercase().to_string()),
+            l => Some(l.as_str_name().to_lowercase().to_string()),
         };
 
         let task = match args.task() {

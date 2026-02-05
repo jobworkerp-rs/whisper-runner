@@ -115,7 +115,7 @@ jobs:
           git lfs pull
           git checkout origin/main -- ./VERSION
           git reset --soft origin/main
-          cp ../target/release/lib*.so runner/
+          cp ../target/release/lib*.so cuda_runner/
           git add .
           if [ $(git diff --staged | wc -l) -eq 0 ]; then
             echo "No changes to commit"
