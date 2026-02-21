@@ -1,16 +1,12 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use jobworkerp_client::plugins::MultiMethodPluginRunner;
-use prost::Message;
 use serde::Deserialize;
 use url::Url;
-use whisper_lib::whisper::Task;
-use whisper_protobuf::protobuf::whisper::{
-    whisper_result::WhisperSegment, WhisperArg, WhisperResult,
-};
-use whisper_runner::{WhisperRunnerPlugin, WhisperSegmentWriter};
+use whisper_lib::whisper::{model::WhisperLoaderImpl, Task};
+use whisper_protobuf::protobuf::whisper::whisper_result::WhisperSegment;
+use whisper_runner::{runner::{WhisperParams, WhisperRunModel}, WhisperSegmentWriter};
 
 #[derive(Parser, Debug, Deserialize, Clone)]
 #[command(author, version, about, long_about = None)]
@@ -55,11 +51,11 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
     if args.request_output_only {
+        use prost::Message;
+        use whisper_protobuf::protobuf::whisper::WhisperArg;
         let req = WhisperArg {
             url: args.input,
             lang: whisper_protobuf::protobuf::whisper::whisper_arg::Language::Auto as i32,
-            task: if args.task == Task::Transcribe { 0 } else { 1 },
-            timestamps: args.timestamps,
             seed: Some(args.seed),
             n_tracks: Some(args.n_tracks),
         };
@@ -90,23 +86,26 @@ fn decode_file(
     seed: u64,
     n_tracks: u64,
 ) -> Result<Vec<WhisperSegment>> {
-    let mut runner = WhisperRunnerPlugin::new_by_env()?;
-    let lang = lang
-        .and_then(|l| whisper_protobuf::protobuf::whisper::whisper_arg::Language::from_str_name(l))
-        .unwrap_or(whisper_protobuf::protobuf::whisper::whisper_arg::Language::Auto);
-    let req = WhisperArg {
-        url: path.to_owned(),
-        lang: lang as i32,
-        task: if task == Task::Transcribe { 0 } else { 1 },
-        timestamps,
-        seed: Some(seed),
-        n_tracks: Some(n_tracks),
-    };
-    let mut buf = Vec::with_capacity(req.encoded_len());
-    req.encode(&mut buf).unwrap();
+    // Model config (model, use_cpu, quantized) is read from WHISPER_* env vars via from_env()
+    let model_loader = WhisperLoaderImpl::from_env()?;
+    let mut model = WhisperRunModel::new_from(&model_loader, task, timestamps)?;
 
-    let result = runner.run(buf, HashMap::new(), Some("run_with_url")).0?;
-    let res = WhisperResult::decode(result.as_slice())?.segments;
+    let params = WhisperParams {
+        seed,
+        language: lang.cloned(),
+        n_tracks: n_tracks as usize,
+    };
+
+    let segs = model.decode_file(path, params)?;
+
+    let res: Vec<WhisperSegment> = segs
+        .into_iter()
+        .map(|s| WhisperSegment {
+            start: s.start,
+            duration: s.duration,
+            text: s.dr.text,
+        })
+        .collect();
 
     tracing::debug!("result:len={},  data={:?}", res.len(), res);
 

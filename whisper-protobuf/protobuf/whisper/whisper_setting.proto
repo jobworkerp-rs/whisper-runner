@@ -3,10 +3,21 @@ syntax = "proto3";
 package whisper;
 
 message WhisperSetting {
-    // model name: 
+    enum Task {
+        Transcribe = 0;
+        Translate = 1;
+    }
+
+    // model name:
     optional string model = 1;
     // if quantized, cpu only (limited by candle)
     bool use_cpu = 2;
 
-    bool quantized =3;
+    bool quantized = 3;
+
+    // Task type: transcribe (same language) or translate (to English).
+    Task task = 4;
+
+    // Enable timestamps mode for segment-level timing.
+    bool timestamps = 5;
 }

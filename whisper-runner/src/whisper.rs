@@ -68,6 +68,39 @@ impl Decoder {
     const LOGPROB_THRESHOLD: f64 = -1.0;
     const COMPRESSION_RATIO_THRESHOLD: f64 = 2.4;
 
+    /// Resets decoder state for reuse between run() calls.
+    pub fn reset(&mut self, seed: u64, language_token: Option<u32>) {
+        self.model.reset_kv_cache();
+        self.rng = rand::rngs::StdRng::seed_from_u64(seed);
+        self.language_token = language_token;
+    }
+
+    pub fn set_language_token(&mut self, language_token: Option<u32>) {
+        self.language_token = language_token;
+    }
+
+    pub fn config(&self) -> &candle_transformers::models::whisper::Config {
+        self.model.config()
+    }
+
+    pub fn model(&mut self) -> &mut WhisperWrapper {
+        &mut self.model
+    }
+
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    /// Detect language using internal model and tokenizer references,
+    /// avoiding split borrow issues at the call site.
+    pub fn detect_language(&mut self, mel: &Tensor) -> Result<u32> {
+        whisper_lib::whisper::multilingual::detect_language(
+            &mut self.model,
+            &self.tokenizer,
+            mel,
+        )
+    }
+
     // TODO same as whisper-lib
     pub fn new(
         model: WhisperWrapper,

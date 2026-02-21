@@ -6,13 +6,9 @@ use crate::{
 };
 use anyhow::{anyhow, Result};
 use candle_core::Device;
-use candle_wrapper::{
-    models::{token_id, ModelWrapper},
-    whisper::WhisperWrapper,
-};
+use candle_wrapper::models::token_id;
 use serde::Deserialize;
 use symphonia::core::io::MediaSource;
-use tokenizers::Tokenizer;
 use whisper_lib::whisper::{model::WhisperLoaderImpl, segment::Segment, Task};
 
 #[derive(Debug, Deserialize, Clone)]
@@ -23,45 +19,51 @@ pub struct WhisperParams {
     /// Language.
     pub language: Option<String>,
 
-    /// Task, when no task is specified, the input tokens contain only the sot token which can
-    /// improve things when in no-timestamp mode.
-    pub task: Task,
-
-    /// Timestamps mode, this is not fully implemented yet.
-    pub timestamps: bool,
-
     /// the track number for decode (for multiple audio track: default 0)
     pub n_tracks: usize,
 }
 
 pub struct WhisperRunModel {
-    /// The model to embed sentences.(bert)
-    model: WhisperWrapper,
-
-    tokenizer: Tokenizer,
-
+    decoder: Decoder,
     device: Arc<Device>,
     /// multilingual model or not
     pub is_multilingual: bool,
 }
 
 impl WhisperRunModel {
-    pub fn new() -> Result<Self> {
+    pub fn new(task: Task, timestamps: bool) -> Result<Self> {
         let model_loader = WhisperLoaderImpl::from_env()?;
-        Self::new_from(&model_loader)
+        Self::new_from(&model_loader, task, timestamps)
     }
-    pub fn new_from(model_loader: &WhisperLoaderImpl) -> Result<Self> {
+    pub fn new_from(
+        model_loader: &WhisperLoaderImpl,
+        task: Task,
+        timestamps: bool,
+    ) -> Result<Self> {
         let models = model_loader.load()?;
         let model = match models.model {
-            ModelWrapper::Whisper(ww) => Ok(ww),
+            candle_wrapper::models::ModelWrapper::Whisper(ww) => Ok(ww),
             m => Err(anyhow!("cannot apply this method to model: {:?}", m)),
         }?;
         let tokenizer = models.tokenizer;
-        Ok(Self {
+        let device = Arc::new(models.device);
+        let is_multilingual = model_loader.model.is_multilingual();
+
+        // Build Decoder at load time to avoid repeated clone
+        let decoder = Decoder::new(
             model,
             tokenizer,
-            device: Arc::new(models.device),
-            is_multilingual: model_loader.model.is_multilingual(),
+            0, // seed will be reset before each run
+            device.clone(),
+            None, // language_token will be set before each run
+            task,
+            timestamps,
+        )?;
+
+        Ok(Self {
+            decoder,
+            device,
+            is_multilingual,
         })
     }
 
@@ -72,7 +74,7 @@ impl WhisperRunModel {
         params: WhisperParams,
     ) -> Result<Vec<Segment>> {
         let buf_sec = crate::whisper::CHUNK_LENGTH as u64;
-        let n_mels = self.model.config().num_mel_bins;
+        let n_mels = self.decoder.config().num_mel_bins;
         let processor = AudioTensorProcessor::new_by_data(
             self.device.clone(),
             data,
@@ -85,7 +87,7 @@ impl WhisperRunModel {
     }
 
     pub fn decode_file(&mut self, input_file: &str, params: WhisperParams) -> Result<Vec<Segment>> {
-        let n_mels = self.model.config().num_mel_bins;
+        let n_mels = self.decoder.config().num_mel_bins;
         let buf_sec = crate::whisper::CHUNK_LENGTH as u64;
         let mut processor = AudioTensorProcessor::new_by_input(
             self.device.clone(),
@@ -117,7 +119,7 @@ impl WhisperRunModel {
         sample_rate: usize,
         params: WhisperParams,
     ) -> Result<Vec<Segment>> {
-        let n_mels = self.model.config().num_mel_bins;
+        let n_mels = self.decoder.config().num_mel_bins;
         let chunk_length = crate::whisper::CHUNK_LENGTH;
         let mut processor = PcmTensorProcessor::new(
             self.device.clone(),
@@ -130,37 +132,30 @@ impl WhisperRunModel {
     }
 
     /// Internal method for decoding with any MelTensorProvider.
+    /// Reuses the Decoder instead of cloning model/tokenizer each time.
     fn decode_with_provider(
         &mut self,
         processor: &mut dyn MelTensorProvider,
         params: WhisperParams,
     ) -> Result<Vec<Segment>> {
         let mel = processor.get_current_mel_tensor()?;
+        // Reset KV cache, RNG seed, and language_token before detection/decoding
+        self.decoder.reset(params.seed, None);
         let language_token = match (self.is_multilingual, params.language.as_ref()) {
-            (true, None) => Some(whisper_lib::whisper::multilingual::detect_language(
-                &mut self.model,
-                &self.tokenizer,
-                &mel,
-            )?),
+            (true, None) => Some(self.decoder.detect_language(&mel)?),
             (false, None) => None,
-            (true, Some(language)) => match token_id(&self.tokenizer, &format!("<|{language}|>")) {
-                Ok(token_id) => Some(token_id),
-                Err(_) => anyhow::bail!("language {language} is not supported"),
-            },
+            (true, Some(language)) => {
+                match token_id(self.decoder.tokenizer(), &format!("<|{language}|>")) {
+                    Ok(token_id) => Some(token_id),
+                    Err(_) => anyhow::bail!("language {language} is not supported"),
+                }
+            }
             (false, Some(_)) => {
                 anyhow::bail!("a language cannot be set for non-multilingual models")
             }
         };
-        let mut dc = Decoder::new(
-            self.model.clone(),
-            self.tokenizer.clone(),
-            params.seed,
-            self.device.clone(),
-            language_token,
-            params.task,
-            params.timestamps,
-        )?;
-        let segs = dc.run(processor)?;
+        self.decoder.set_language_token(language_token);
+        let segs = self.decoder.run(processor)?;
         Ok(Self::merge_segs_with_ts(segs))
     }
 

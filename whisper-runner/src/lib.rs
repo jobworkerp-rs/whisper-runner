@@ -32,15 +32,6 @@ use crate::{
     audio::pcm::{bytes_to_f32_samples, validate_and_normalize_pcm_args},
     runner::WhisperParams,
 };
-// impl From<whisper_protobuf::protobuf::whisper::WhisperOperation> for WhisperLoaderImpl {
-//     fn from(op: WhisperOperation) -> Self {
-//         Self {
-//             use_cpu: op.use_cpu,
-//             quantized: op.quantized,
-//             model: op.model.map(|v| v.into()).unwrap_or(WhichModel::LargeV3),
-//         }
-//     }
-// }
 
 #[global_allocator]
 static ALLOCATOR: System = System;
@@ -63,29 +54,60 @@ pub extern "C" fn free_multi_method_plugin(ptr: Box<dyn MultiMethodPluginRunner 
 
 pub struct WhisperRunnerPlugin {
     pub model: Option<Arc<RwLock<WhisperRunModel>>>,
+    runtime: Option<tokio::runtime::Runtime>,
 }
-// static DATA: OnceCell<Bytes> = OnceCell::new();
 
 impl WhisperRunnerPlugin {
     pub fn new() -> Self {
-        Self { model: None }
+        Self {
+            model: None,
+            runtime: None,
+        }
     }
     pub fn new_by_env() -> Result<Self> {
-        let model = WhisperRunModel::new()?;
+        let task = match std::env::var("WHISPER_TASK").as_deref() {
+            Ok("translate") => Task::Translate,
+            _ => Task::Transcribe,
+        };
+        let timestamps = std::env::var("WHISPER_TIMESTAMPS")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        let model = WhisperRunModel::new(task, timestamps)?;
+        let runtime = tokio::runtime::Runtime::new()?;
         Ok(Self {
             model: Some(Arc::new(RwLock::new(model))),
+            runtime: Some(runtime),
         })
     }
-    pub fn load_from(&mut self, conf: WhisperSetting) -> Result<Self> {
-        let model = WhisperRunModel::new_from(&WhisperLoaderImpl::new(
-            conf.use_cpu,
-            conf.quantized,
-            conf.model.map(|v| v.into()).unwrap_or(WhichModel::LargeV3),
-        ))?;
-        Ok(Self {
-            model: Some(Arc::new(RwLock::new(model))),
-        })
+    pub fn load_from(&mut self, conf: WhisperSetting) -> Result<()> {
+        let task = Self::setting_task_to_task(conf.task());
+        let model = WhisperRunModel::new_from(
+            &WhisperLoaderImpl::new(
+                conf.use_cpu,
+                conf.quantized,
+                conf.model.map(|v| v.into()).unwrap_or(WhichModel::LargeV3),
+            ),
+            task,
+            conf.timestamps,
+        )?;
+        self.model = Some(Arc::new(RwLock::new(model)));
+        self.runtime = Some(tokio::runtime::Runtime::new()?);
+        Ok(())
     }
+
+    fn setting_task_to_task(
+        t: whisper_protobuf::protobuf::whisper::whisper_setting::Task,
+    ) -> Task {
+        match t {
+            whisper_protobuf::protobuf::whisper::whisper_setting::Task::Transcribe => {
+                Task::Transcribe
+            }
+            whisper_protobuf::protobuf::whisper::whisper_setting::Task::Translate => {
+                Task::Translate
+            }
+        }
+    }
+
     // XXX unused
     async fn get_temp_file(&self, url: &String) -> Result<(TempDir, PathBuf)> {
         // The temporary directory is automatically removed on program exit.
@@ -126,6 +148,8 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
         let operation = WhisperSetting::decode(&mut Cursor::new(operation))
             .map_err(|e| anyhow!("decode error: {}", e))?;
 
+        let task = Self::setting_task_to_task(operation.task());
+
         let model_loader = WhisperLoaderImpl::new(
             operation.use_cpu,
             operation.quantized,
@@ -136,7 +160,10 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
         );
         self.model = Some(Arc::new(RwLock::new(WhisperRunModel::new_from(
             &model_loader,
+            task,
+            operation.timestamps,
         )?)));
+        self.runtime = Some(tokio::runtime::Runtime::new()?);
         Ok(())
     }
 
@@ -264,8 +291,12 @@ impl WhisperRunnerPlugin {
 
         let start = std::time::Instant::now();
 
-        // Use tokio runtime for async file download
-        tokio::runtime::Runtime::new()?.block_on(async {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| anyhow!("runtime is not initialized"))?;
+
+        runtime.block_on(async {
             let (_tmp_dir, path) = if args.url.trim().starts_with("http") {
                 tracing::info!("download file from url: {}", &args.url);
                 let (dir, p) = self.get_temp_file(&args.url).await?;
@@ -281,20 +312,9 @@ impl WhisperRunnerPlugin {
                     l => Some(l.as_str_name().to_lowercase().to_string()),
                 };
 
-            let task = match args.task() {
-                whisper_protobuf::protobuf::whisper::whisper_arg::Task::Transcribe => {
-                    Task::Transcribe
-                }
-                whisper_protobuf::protobuf::whisper::whisper_arg::Task::Translate => {
-                    Task::Translate
-                }
-            };
-
             let params = WhisperParams {
                 seed: args.seed.unwrap_or(rand::random::<u64>()),
                 language,
-                task,
-                timestamps: args.timestamps,
                 n_tracks: args.n_tracks.unwrap_or(0) as usize,
             };
 
@@ -341,16 +361,9 @@ impl WhisperRunnerPlugin {
             l => Some(l.as_str_name().to_lowercase().to_string()),
         };
 
-        let task = match args.task() {
-            whisper_pcm_arg::Task::Transcribe => Task::Transcribe,
-            whisper_pcm_arg::Task::Translate => Task::Translate,
-        };
-
         let params = WhisperParams {
             seed: args.seed.unwrap_or(rand::random::<u64>()),
             language,
-            task,
-            timestamps: args.timestamps,
             n_tracks: 0, // PCM data is always single track
         };
 
@@ -473,8 +486,6 @@ mod tests {
         let args = WhisperArg {
             url: sample_path.to_string_lossy().to_string(),
             lang: 0, // AUTO
-            task: 0, // Transcribe
-            timestamps: false,
             seed: Some(42),
             n_tracks: None,
         };
@@ -511,8 +522,6 @@ mod tests {
             channels: Some(1),
             bits_per_sample: Some(16),
             lang: 0, // AUTO
-            task: 0, // Transcribe
-            timestamps: false,
             seed: Some(42),
         };
         let mut buf = Vec::with_capacity(args.encoded_len());
@@ -593,8 +602,6 @@ mod tests {
             channels: None,    // Default 1
             bits_per_sample: None, // Default 16
             lang: 0,
-            task: 0,
-            timestamps: false,
             seed: Some(42),
         };
         let mut buf = Vec::with_capacity(args.encoded_len());
