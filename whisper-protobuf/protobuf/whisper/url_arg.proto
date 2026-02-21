@@ -106,11 +106,6 @@ message WhisperArg {
     HAw = 99;
   }
 
-  enum Task {
-    Transcribe = 0;
-    Translate = 1;
-  }
-
   // The url of the voice file to summarize. (file path or http(s) url)
   string url = 1;
 
@@ -120,12 +115,9 @@ message WhisperArg {
   // The seed to use when generating random samples.
   optional uint64 seed = 3;
 
-  /// Task, when no task is specified, the input tokens contain only the sot
-  /// token which can improve things when in no-timestamp mode.
-  Task task = 4;
-
-  // Timestamps mode.
-  bool timestamps = 5;
+  // task and timestamps moved to WhisperSetting
+  reserved 4, 5;
+  reserved "task", "timestamps";
 
   // track index of decoding target  (default: 0)
   optional uint64 n_tracks = 6;
