@@ -4,6 +4,7 @@ pub mod utils;
 pub mod whisper;
 
 use anyhow::{anyhow, Result};
+use futures_util::StreamExt;
 use jobworkerp_client::{
     jobworkerp::data::{MethodJsonSchema, MethodSchema, StreamingOutputType},
     plugins::MultiMethodPluginRunner,
@@ -13,19 +14,22 @@ use runner::WhisperRunModel;
 use std::{
     alloc::System,
     collections::HashMap,
-    fs::File,
-    io::Cursor,
+    io::{Cursor, Write},
+    net::ToSocketAddrs,
     path::PathBuf,
     sync::{Arc, RwLock},
 };
 use tempfile::{Builder, TempDir};
 use whisper_lib::whisper::{
     model::{WhichModel, WhisperLoaderImpl},
+    streaming::processor::{
+        BufferTrimmingMode, StreamingConfig, StreamingPolicyType, StreamingProcessor,
+    },
     Task,
 };
 use whisper_protobuf::protobuf::whisper::{
-    whisper_pcm_arg, whisper_result::WhisperSegment, WhisperArg, WhisperPcmArg, WhisperResult,
-    WhisperSetting,
+    whisper_result::WhisperSegment, Language, WhisperArg, WhisperPcmArg, WhisperResult,
+    WhisperSetting, WhisperStreamingArg, WhisperStreamingResult, WhisperStreamingSegment,
 };
 
 use crate::{
@@ -39,6 +43,24 @@ static ALLOCATOR: System = System;
 // Method names for the multi-method plugin
 const METHOD_RUN_WITH_URL: &str = "run_with_url";
 const METHOD_RUN_WITH_PCM: &str = "run_with_pcm";
+const METHOD_RUN_STREAMING: &str = "run_streaming";
+
+/// Replace `import "whisper/language.proto";` with the inline Language enum
+/// so that each proto string is self-contained for server-side parsing.
+/// The enum is moved to the end so the primary message stays first.
+fn inline_language_import(proto: &str) -> String {
+    const LANGUAGE_ENUM: &str =
+        include_str!("../../whisper-protobuf/protobuf/whisper/language.proto");
+    // Extract just the enum body (skip syntax/package lines)
+    let enum_body = LANGUAGE_ENUM
+        .lines()
+        .skip_while(|l| !l.starts_with("enum Language"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Remove the import line and append the enum at the end
+    let without_import = proto.replace("import \"whisper/language.proto\";\n", "");
+    format!("{}\n{}", without_import.trim_end(), enum_body)
+}
 
 #[allow(improper_ctypes_definitions)]
 #[unsafe(no_mangle)]
@@ -55,6 +77,13 @@ pub extern "C" fn free_multi_method_plugin(ptr: Box<dyn MultiMethodPluginRunner 
 pub struct WhisperRunnerPlugin {
     pub model: Option<Arc<RwLock<WhisperRunModel>>>,
     runtime: Option<tokio::runtime::Runtime>,
+    task: Task,
+    // Streaming state
+    streaming_processor: Option<StreamingProcessor>,
+    feed_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    stream_finished: bool,
+    stream_canceled: bool,
+    streaming_config: Option<whisper_protobuf::protobuf::whisper::StreamingConfig>,
 }
 
 impl WhisperRunnerPlugin {
@@ -62,6 +91,12 @@ impl WhisperRunnerPlugin {
         Self {
             model: None,
             runtime: None,
+            task: Task::Transcribe,
+            streaming_processor: None,
+            feed_rx: None,
+            stream_finished: false,
+            stream_canceled: false,
+            streaming_config: None,
         }
     }
     pub fn new_by_env() -> Result<Self> {
@@ -77,6 +112,12 @@ impl WhisperRunnerPlugin {
         Ok(Self {
             model: Some(Arc::new(RwLock::new(model))),
             runtime: Some(runtime),
+            task,
+            streaming_processor: None,
+            feed_rx: None,
+            stream_finished: false,
+            stream_canceled: false,
+            streaming_config: None,
         })
     }
     pub fn load_from(&mut self, conf: WhisperSetting) -> Result<()> {
@@ -90,6 +131,7 @@ impl WhisperRunnerPlugin {
             task,
             conf.timestamps,
         )?;
+        self.task = task;
         self.model = Some(Arc::new(RwLock::new(model)));
         self.runtime = Some(tokio::runtime::Runtime::new()?);
         Ok(())
@@ -108,11 +150,25 @@ impl WhisperRunnerPlugin {
         }
     }
 
-    // XXX unused
+    /// Maximum download size: 500 MB
+    const MAX_DOWNLOAD_BYTES: u64 = 500 * 1024 * 1024;
+
     async fn get_temp_file(&self, url: &String) -> Result<(TempDir, PathBuf)> {
-        // The temporary directory is automatically removed on program exit.
+        Self::validate_url_not_private(url)?;
+
         let tmp_dir = Builder::new().prefix("whisper").tempdir()?;
         let response = reqwest::get(url).await?;
+
+        // Check Content-Length header if present
+        if let Some(content_length) = response.content_length() {
+            if content_length > Self::MAX_DOWNLOAD_BYTES {
+                return Err(anyhow!(
+                    "Response too large: {} bytes (max {} bytes)",
+                    content_length,
+                    Self::MAX_DOWNLOAD_BYTES
+                ));
+            }
+        }
 
         let fname = response
             .url()
@@ -122,16 +178,85 @@ impl WhisperRunnerPlugin {
             .unwrap_or("tmp.bin");
         let fname = tmp_dir.path().join(fname);
         tracing::info!("download file will be located under: '{:?}'", &fname);
-        let mut dest = File::create(&fname)?;
-        let content = response.bytes().await?;
-        std::io::copy(&mut content.as_ref(), &mut dest)?;
+
+        // Stream download with size limit
+        let mut dest = std::fs::File::create(&fname)?;
+        let mut stream = response.bytes_stream();
+        let mut downloaded: u64 = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            downloaded += chunk.len() as u64;
+            if downloaded > Self::MAX_DOWNLOAD_BYTES {
+                // Clean up partial file
+                drop(dest);
+                let _ = std::fs::remove_file(&fname);
+                return Err(anyhow!(
+                    "Download exceeded size limit: {} bytes (max {} bytes)",
+                    downloaded,
+                    Self::MAX_DOWNLOAD_BYTES
+                ));
+            }
+            dest.write_all(&chunk)?;
+        }
         Ok((tmp_dir, fname))
+    }
+
+    /// Reject URLs that resolve to private/loopback addresses (SSRF prevention).
+    fn validate_url_not_private(url_str: &str) -> Result<()> {
+        let parsed = url::Url::parse(url_str)
+            .map_err(|e| anyhow!("invalid URL: {}", e))?;
+
+        let host = parsed.host_str()
+            .ok_or_else(|| anyhow!("URL has no host"))?;
+        let port = parsed.port_or_known_default()
+            .unwrap_or(443);
+
+        let addr_str = format!("{}:{}", host, port);
+        let addrs: Vec<_> = addr_str.to_socket_addrs()
+            .map_err(|e| anyhow!("DNS resolution failed for {}: {}", host, e))?
+            .collect();
+
+        for addr in &addrs {
+            let ip = addr.ip();
+            if ip.is_loopback() || ip.is_unspecified() {
+                return Err(anyhow!("URL resolves to disallowed address: {}", ip));
+            }
+            match ip {
+                std::net::IpAddr::V4(v4) => {
+                    if v4.is_private() || v4.is_link_local() {
+                        return Err(anyhow!("URL resolves to private address: {}", v4));
+                    }
+                }
+                std::net::IpAddr::V6(v6) => {
+                    // Reject IPv6 loopback (::1) and link-local (fe80::/10)
+                    if v6.is_loopback() {
+                        return Err(anyhow!("URL resolves to disallowed address: {}", v6));
+                    }
+                    let segments = v6.segments();
+                    if segments[0] & 0xffc0 == 0xfe80 {
+                        return Err(anyhow!("URL resolves to link-local address: {}", v6));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 impl Default for WhisperRunnerPlugin {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Extract a human-readable message from a panic payload.
+fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
     }
 }
 
@@ -158,6 +283,8 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
                 .map(|v| v.into())
                 .unwrap_or(WhichModel::LargeV3),
         );
+        self.streaming_config = operation.streaming.clone();
+        self.task = task;
         self.model = Some(Arc::new(RwLock::new(WhisperRunModel::new_from(
             &model_loader,
             task,
@@ -177,6 +304,7 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
         let result = match method {
             METHOD_RUN_WITH_URL => self.run_with_url(arg),
             METHOD_RUN_WITH_PCM => self.run_with_pcm(arg),
+            METHOD_RUN_STREAMING => self.run_streaming_batch(arg),
             _ => {
                 let available: Vec<_> = self.method_proto_map().keys().cloned().collect();
                 Err(anyhow!(
@@ -190,12 +318,16 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
     }
 
     fn cancel(&mut self) -> bool {
-        tracing::warn!("WhisperRunner cancel: not implemented!");
-        false
+        // Drop feed receiver to signal stream end
+        self.feed_rx.take();
+        self.streaming_processor.take();
+        self.stream_finished = true;
+        self.stream_canceled = true;
+        true
     }
 
     fn is_canceled(&self) -> bool {
-        false
+        self.stream_canceled
     }
 
     fn runner_settings_proto(&self) -> String {
@@ -203,10 +335,12 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
     }
 
     fn method_proto_map(&self) -> HashMap<String, MethodSchema> {
-        let url_arg_proto =
-            include_str!("../../whisper-protobuf/protobuf/whisper/url_arg.proto").to_string();
-        let pcm_arg_proto =
-            include_str!("../../whisper-protobuf/protobuf/whisper/pcm_arg.proto").to_string();
+        let url_arg_proto = inline_language_import(
+            include_str!("../../whisper-protobuf/protobuf/whisper/url_arg.proto"),
+        );
+        let pcm_arg_proto = inline_language_import(
+            include_str!("../../whisper-protobuf/protobuf/whisper/pcm_arg.proto"),
+        );
         let result_proto =
             include_str!("../../whisper-protobuf/protobuf/whisper/whisper_result.proto")
                 .to_string();
@@ -222,6 +356,8 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
                     "Transcribe audio from URL or file path".to_string(),
                 ),
                 output_type: StreamingOutputType::NonStreaming.into(),
+                need_feed: false,
+                feed_data_proto: None,
             },
         );
 
@@ -229,15 +365,243 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
             METHOD_RUN_WITH_PCM.to_string(),
             MethodSchema {
                 args_proto: pcm_arg_proto,
-                result_proto,
+                result_proto: result_proto.clone(),
                 description: Some(
                     "Transcribe audio from raw PCM data (16kHz mono by default)".to_string(),
                 ),
                 output_type: StreamingOutputType::NonStreaming.into(),
+                need_feed: false,
+                feed_data_proto: None,
+            },
+        );
+
+        let streaming_arg_proto = inline_language_import(
+            include_str!("../../whisper-protobuf/protobuf/whisper/streaming_arg.proto"),
+        );
+        let streaming_result_proto =
+            include_str!("../../whisper-protobuf/protobuf/whisper/streaming_result.proto")
+                .to_string();
+
+        map.insert(
+            METHOD_RUN_STREAMING.to_string(),
+            MethodSchema {
+                args_proto: streaming_arg_proto.clone(),
+                result_proto: streaming_result_proto,
+                description: Some(
+                    "Real-time streaming transcription via feed channel".to_string(),
+                ),
+                output_type: StreamingOutputType::Both.into(),
+                need_feed: true,
+                feed_data_proto: Some(streaming_arg_proto),
             },
         );
 
         map
+    }
+
+    fn supports_feed(&self, using: Option<&str>) -> bool {
+        using == Some(METHOD_RUN_STREAMING)
+    }
+
+    fn feed_data_proto(&self, using: Option<&str>) -> Option<String> {
+        if using == Some(METHOD_RUN_STREAMING) {
+            Some(inline_language_import(
+                include_str!("../../whisper-protobuf/protobuf/whisper/streaming_arg.proto"),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn setup_feed_channel(
+        &mut self,
+        using: Option<&str>,
+    ) -> Option<tokio::sync::mpsc::Sender<Vec<u8>>> {
+        if using != Some(METHOD_RUN_STREAMING) {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        self.feed_rx = Some(rx);
+        self.stream_finished = false;
+        self.stream_canceled = false;
+        Some(tx)
+    }
+
+    fn begin_stream(
+        &mut self,
+        arg: Vec<u8>,
+        _metadata: HashMap<String, String>,
+        using: Option<&str>,
+    ) -> Result<()> {
+        if using != Some(METHOD_RUN_STREAMING) {
+            return Err(anyhow!("begin_stream only supports run_streaming method"));
+        }
+
+        let model = self
+            .model
+            .clone()
+            .ok_or_else(|| anyhow!("model is not loaded"))?;
+
+        // Decode initial streaming arg for language/sample_rate info
+        let args = WhisperStreamingArg::decode(arg.as_slice())
+            .map_err(|e| anyhow!("decode error: {}", e))?;
+
+        let language = match args.lang() {
+            Language::Auto => None,
+            l => Some(l.as_str_name().to_lowercase().to_string()),
+        };
+
+        // Build StreamingConfig from proto config or defaults
+        let config = self.build_streaming_config(language);
+
+        // Get tokenizer and device from model
+        let (tokenizer, device, model_name) = {
+            let model_guard = model
+                .read()
+                .map_err(|e| anyhow!("failed to lock model: {}", e))?;
+            let tokenizer = model_guard.decoder().tokenizer().clone();
+            let device = model_guard.device().as_ref().clone();
+            let model_name = std::env::var("WHISPER_MODEL").unwrap_or_else(|_| "large-v3".to_string());
+            (tokenizer, device, model_name)
+        };
+
+        let mut processor = StreamingProcessor::new(
+            model as Arc<RwLock<dyn whisper_lib::whisper::streaming::WhisperModelForStreaming>>,
+            tokenizer,
+            device,
+            &model_name,
+            config,
+        )?;
+
+        // Process initial PCM data if provided (result discarded at setup)
+        if !args.pcm_data.is_empty() {
+            let pcm_params = validate_and_normalize_pcm_args(
+                args.sample_rate,
+                args.channels,
+                args.bits_per_sample,
+                args.pcm_data.len(),
+            )?;
+            let samples = bytes_to_f32_samples(&args.pcm_data, &pcm_params)?;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                processor.feed_pcm_and_process(&samples)
+            }));
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(panic_info) => {
+                    let msg = panic_payload_to_string(&*panic_info);
+                    tracing::error!("Panic in begin_stream inference: {}", msg);
+                    return Err(anyhow!("inference panicked in begin_stream: {}", msg));
+                }
+            }
+        }
+
+        self.streaming_processor = Some(processor);
+        self.stream_finished = false;
+        self.stream_canceled = false;
+        Ok(())
+    }
+
+    fn receive_stream(&mut self) -> Result<Option<Vec<u8>>> {
+        // Two-step termination: after stream_finished is set, return None to signal end
+        if self.stream_finished {
+            self.streaming_processor = None;
+            self.feed_rx = None;
+            self.stream_finished = false;
+            return Ok(None);
+        }
+
+        let rt = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| anyhow!("runtime not initialized"))?;
+        let rx = self
+            .feed_rx
+            .as_mut()
+            .ok_or_else(|| anyhow!("feed channel not set up"))?;
+        let processor = self
+            .streaming_processor
+            .as_mut()
+            .ok_or_else(|| anyhow!("streaming processor not initialized"))?;
+        let stream_finished = &mut self.stream_finished;
+
+        // Buffer feed chunks until inference actually produces output,
+        // matching the local-mode behavior where multiple chunks accumulate
+        // before an inference run triggers.
+        rt.block_on(async {
+            loop {
+                match rx.recv().await {
+                    Some(data) => {
+                        let args = WhisperStreamingArg::decode(data.as_slice())
+                            .map_err(|e| anyhow!("decode feed data error: {}", e))?;
+
+                        if args.pcm_data.is_empty() {
+                            continue;
+                        }
+
+                        let pcm_params = validate_and_normalize_pcm_args(
+                            args.sample_rate,
+                            args.channels,
+                            args.bits_per_sample,
+                            args.pcm_data.len(),
+                        )?;
+                        let samples = bytes_to_f32_samples(&args.pcm_data, &pcm_params)?;
+                        let infer_result = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                processor.feed_pcm_and_process(&samples)
+                            }),
+                        );
+                        let output = match infer_result {
+                            Ok(r) => r?,
+                            Err(panic_info) => {
+                                *stream_finished = true;
+                                let msg = panic_payload_to_string(&*panic_info);
+                                tracing::error!(
+                                    "Panic in receive_stream inference: {}",
+                                    msg,
+                                );
+                                return Err(anyhow!(
+                                    "inference panicked in receive_stream: {}",
+                                    msg,
+                                ));
+                            }
+                        };
+                        // Only return when inference produced actual output.
+                        // When min_chunk_sec is not reached, continue buffering
+                        // to avoid sending empty results that waste server cycles.
+                        if let Some(ref o) = output {
+                            let result = Self::streaming_output_to_proto(o);
+                            return Ok(Some(result.encode_to_vec()));
+                        }
+                        // None → not enough audio yet, keep receiving
+                    }
+                    None => {
+                        // Sender dropped → finalize
+                        let finish_result = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| processor.finish()),
+                        );
+                        let output = match finish_result {
+                            Ok(r) => r?,
+                            Err(panic_info) => {
+                                *stream_finished = true;
+                                let msg = panic_payload_to_string(&*panic_info);
+                                tracing::error!(
+                                    "Panic in receive_stream finish: {}",
+                                    msg,
+                                );
+                                return Err(anyhow!(
+                                    "inference panicked in receive_stream finish: {}",
+                                    msg,
+                                ));
+                            }
+                        };
+                        let result = Self::streaming_output_to_proto(&output);
+                        *stream_finished = true;
+                        return Ok(Some(result.encode_to_vec()));
+                    }
+                }
+            }
+        })
     }
 
     fn settings_schema(&self) -> String {
@@ -260,6 +624,7 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
             MethodJsonSchema {
                 args_schema: serde_json::to_string(&url_args_schema).unwrap_or_default(),
                 result_schema: serde_json::to_string(&result_schema).ok(),
+                feed_data_schema: None,
             },
         );
 
@@ -271,6 +636,21 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
             MethodJsonSchema {
                 args_schema: serde_json::to_string(&pcm_args_schema).unwrap_or_default(),
                 result_schema: serde_json::to_string(&result_schema).ok(),
+                feed_data_schema: None,
+            },
+        );
+
+        // run_streaming method
+        let streaming_args_schema = schemars::schema_for!(WhisperStreamingArg);
+        let streaming_result_schema = schemars::schema_for!(WhisperStreamingResult);
+        let feed_data_schema = schemars::schema_for!(WhisperStreamingArg);
+
+        map.insert(
+            METHOD_RUN_STREAMING.to_string(),
+            MethodJsonSchema {
+                args_schema: serde_json::to_string(&streaming_args_schema).unwrap_or_default(),
+                result_schema: serde_json::to_string(&streaming_result_schema).ok(),
+                feed_data_schema: serde_json::to_string(&feed_data_schema).ok(),
             },
         );
 
@@ -308,7 +688,7 @@ impl WhisperRunnerPlugin {
 
             let language =
                 match args.lang() {
-                    whisper_protobuf::protobuf::whisper::whisper_arg::Language::Auto => None,
+                    Language::Auto => None,
                     l => Some(l.as_str_name().to_lowercase().to_string()),
                 };
 
@@ -357,7 +737,7 @@ impl WhisperRunnerPlugin {
         let samples = bytes_to_f32_samples(&args.pcm, &pcm_params)?;
 
         let language = match args.lang() {
-            whisper_pcm_arg::Language::Auto => None,
+            Language::Auto => None,
             l => Some(l.as_str_name().to_lowercase().to_string()),
         };
 
@@ -378,6 +758,167 @@ impl WhisperRunnerPlugin {
         );
 
         Self::encode_result(segs)
+    }
+
+    fn build_streaming_config(&self, language: Option<String>) -> StreamingConfig {
+        if let Some(ref proto_cfg) = self.streaming_config {
+            let policy = match proto_cfg.policy() {
+                whisper_protobuf::protobuf::whisper::StreamingPolicy::AlignAtt => {
+                    StreamingPolicyType::AlignAtt
+                }
+                whisper_protobuf::protobuf::whisper::StreamingPolicy::LocalAgreement => {
+                    StreamingPolicyType::LocalAgreement
+                }
+            };
+            let buffer_trimming_mode = match proto_cfg.buffer_trimming_mode() {
+                whisper_protobuf::protobuf::whisper::BufferTrimmingMode::Segment => {
+                    BufferTrimmingMode::Segment
+                }
+                whisper_protobuf::protobuf::whisper::BufferTrimmingMode::Sentence => {
+                    BufferTrimmingMode::Sentence
+                }
+            };
+            let defaults = StreamingConfig::default();
+            // proto3 uses 0.0 as default for float fields, so we treat
+            // non-positive values (0.0 and negative) as "use default".
+            // To explicitly disable a feature, use a negative value.
+            StreamingConfig {
+                min_chunk_sec: if proto_cfg.min_chunk_sec > 0.0 {
+                    proto_cfg.min_chunk_sec
+                } else if proto_cfg.min_chunk_sec < 0.0 {
+                    0.0
+                } else {
+                    defaults.min_chunk_sec
+                },
+                buffer_trimming_sec: if proto_cfg.buffer_trimming_sec > 0.0 {
+                    proto_cfg.buffer_trimming_sec
+                } else if proto_cfg.buffer_trimming_sec < 0.0 {
+                    0.0
+                } else {
+                    defaults.buffer_trimming_sec
+                },
+                policy,
+                align_att_stop_threshold: if proto_cfg.align_att_stop_threshold > 0 {
+                    proto_cfg.align_att_stop_threshold as usize
+                } else {
+                    defaults.align_att_stop_threshold
+                },
+                confidence_threshold: if proto_cfg.confidence_threshold > 0.0 {
+                    proto_cfg.confidence_threshold
+                } else if proto_cfg.confidence_threshold < 0.0 {
+                    0.0
+                } else {
+                    defaults.confidence_threshold
+                },
+                buffer_trimming_mode,
+                task: self.task,
+                language,
+                no_speech_threshold: if proto_cfg.no_speech_threshold > 0.0 {
+                    proto_cfg.no_speech_threshold
+                } else if proto_cfg.no_speech_threshold < 0.0 {
+                    0.0
+                } else {
+                    defaults.no_speech_threshold
+                },
+            }
+        } else {
+            StreamingConfig {
+                language,
+                ..StreamingConfig::default()
+            }
+        }
+    }
+
+    fn streaming_output_to_proto(
+        output: &whisper_lib::whisper::streaming::StreamingOutput,
+    ) -> WhisperStreamingResult {
+        WhisperStreamingResult {
+            new_confirmed_segments: output
+                .new_confirmed_segments
+                .iter()
+                .map(|seg| WhisperStreamingSegment {
+                    start: seg.start,
+                    duration: seg.duration,
+                    text: seg.text.clone(),
+                })
+                .collect(),
+            tentative_text: output.tentative_text.clone(),
+            current_offset: output.current_offset,
+            is_final: output.is_final,
+        }
+    }
+
+    /// Batch mode for run_streaming: processes all PCM data at once.
+    fn run_streaming_batch(&mut self, arg: Vec<u8>) -> Result<Vec<u8>> {
+        let model = self
+            .model
+            .clone()
+            .ok_or_else(|| anyhow!("model is not loaded"))?;
+
+        let args = WhisperStreamingArg::decode(arg.as_slice())
+            .map_err(|e| anyhow!("decode error: {}", e))?;
+
+        let language = match args.lang() {
+            Language::Auto => None,
+            l => Some(l.as_str_name().to_lowercase().to_string()),
+        };
+
+        let config = self.build_streaming_config(language);
+
+        let (tokenizer, device, model_name) = {
+            let model_guard = model
+                .read()
+                .map_err(|e| anyhow!("failed to lock model: {}", e))?;
+            let tokenizer = model_guard.decoder().tokenizer().clone();
+            let device = model_guard.device().as_ref().clone();
+            let model_name =
+                std::env::var("WHISPER_MODEL").unwrap_or_else(|_| "large-v3".to_string());
+            (tokenizer, device, model_name)
+        };
+
+        let mut processor = StreamingProcessor::new(
+            model as Arc<RwLock<dyn whisper_lib::whisper::streaming::WhisperModelForStreaming>>,
+            tokenizer,
+            device,
+            &model_name,
+            config,
+        )?;
+
+        if !args.pcm_data.is_empty() {
+            let pcm_params = validate_and_normalize_pcm_args(
+                args.sample_rate,
+                args.channels,
+                args.bits_per_sample,
+                args.pcm_data.len(),
+            )?;
+            let samples = bytes_to_f32_samples(&args.pcm_data, &pcm_params)?;
+            let feed_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                processor.feed_pcm_and_process(&samples)
+            }));
+            match feed_result {
+                Ok(r) => { let _ = r?; }
+                Err(panic_info) => {
+                    let msg = panic_payload_to_string(&*panic_info);
+                    tracing::error!("Panic in run_streaming_batch feed: {}", msg);
+                    return Err(anyhow!("inference panicked in run_streaming_batch feed: {}", msg));
+                }
+            }
+        }
+        let finish_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            processor.finish()
+        }));
+        let output = match finish_result {
+            Ok(r) => r?,
+            Err(panic_info) => {
+                let msg = panic_payload_to_string(&*panic_info);
+                tracing::error!("Panic in run_streaming_batch finish: {}", msg);
+                return Err(anyhow!("inference panicked in run_streaming_batch finish: {}", msg));
+            }
+        };
+        let result = Self::streaming_output_to_proto(&output);
+        let mut buf = Vec::with_capacity(result.encoded_len());
+        result.encode(&mut buf)?;
+        Ok(buf)
     }
 
     /// Encodes segments to protobuf result.

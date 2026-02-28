@@ -4,3 +4,6 @@
 [submodule "modules/jobworkerp-client"]
 	path = modules/jobworkerp-client
 	url = https://github.com/jobworkerp-rs/jobworkerp-client-rs.git
+[submodule "modules/candle"]
+	path = modules/candle
+	url = https://github.com/sutr-app/candle.git

@@ -147,6 +147,60 @@ pub fn log_mel_spectrogram_w<T: Float>(
     mel
 }
 
+/// Compute log-mel spectrogram for a range of frames [start_frame..end_frame),
+/// writing into `out_mel` in column-major layout: out_mel[mel_bin * total_frames + frame].
+/// Only the specified frame range is computed; caller manages the full buffer.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_mel_frames_range(
+    hann: &[f32],
+    samples: &[f32],
+    filters: &[f32],
+    fft_size: usize,
+    fft_step: usize,
+    n_mel: usize,
+    total_frames: usize,
+    start_frame: usize,
+    end_frame: usize,
+    out_mel: &mut [f32],
+) {
+    let n_fft = 1 + fft_size / 2;
+    let mut fft_in = vec![0.0f32; fft_size];
+
+    for i in start_frame..end_frame {
+        let offset = i * fft_step;
+
+        // Apply Hanning window
+        for j in 0..fft_size {
+            fft_in[j] = if offset + j < samples.len() {
+                hann[j] * samples[offset + j]
+            } else {
+                0.0
+            };
+        }
+
+        // FFT -> mag^2
+        let mut fft_out: Vec<f32> = fft(&fft_in);
+
+        for j in 0..fft_size {
+            fft_out[j] =
+                fft_out[2 * j] * fft_out[2 * j] + fft_out[2 * j + 1] * fft_out[2 * j + 1];
+        }
+        for j in 1..fft_size / 2 {
+            let v = fft_out[fft_size - j];
+            fft_out[j] += v;
+        }
+
+        // Mel spectrogram
+        for j in 0..n_mel {
+            let mut sum = 0.0f32;
+            for k in 0..n_fft {
+                sum += fft_out[k] * filters[j * n_fft + k];
+            }
+            out_mel[j * total_frames + i] = sum.max(1e-10).log10();
+        }
+    }
+}
+
 pub fn log_mel_spectrogram_<T: Float + std::fmt::Display>(
     samples: &[T],
     filters: &[T],

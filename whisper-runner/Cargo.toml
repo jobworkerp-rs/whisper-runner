@@ -10,6 +10,10 @@ crate-type = ["dylib", "lib"]
 name = "whisper-test"
 path = "src/main.rs"
 
+[[bin]]
+name = "whisper-streaming-test"
+path = "src/streaming_test.rs"
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
@@ -35,6 +39,7 @@ once_cell = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
+futures-util = { workspace = true }
 reqwest = { workspace = true }
 rubato = { workspace = true }
 schemars = "1.0.2"
@@ -46,6 +51,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokenizers = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+tonic = { workspace = true }
 tracing = { workspace = true, features = ["log"] }
 tracing-chrome = { workspace = true }
 tracing-subscriber = { workspace = true }

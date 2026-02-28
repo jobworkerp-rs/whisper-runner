@@ -61,7 +61,7 @@ impl AudioTensorProcessor {
         device: Arc<Device>,
         data: Box<dyn MediaSource>,
         ext: Option<&String>,
-        buf_sec: u64,
+        buf_sec: f64,
         n_mels: usize,
         n_tracks: usize,
     ) -> Result<Self> {
@@ -72,7 +72,7 @@ impl AudioTensorProcessor {
     pub fn new_by_input(
         device: Arc<Device>,
         input: String,
-        buf_sec: u64,
+        buf_sec: f64,
         n_mels: usize,
         n_tracks: usize,
     ) -> Result<Self> {

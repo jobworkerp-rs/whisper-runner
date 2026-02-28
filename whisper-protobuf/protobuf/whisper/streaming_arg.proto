@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package whisper;
+
+import "whisper/language.proto";
+
+// Streaming PCM chunk input for real-time Whisper transcription.
+// Sent via FeedToStream RPC.
+message WhisperStreamingArg {
+  // Raw PCM audio data chunk.
+  bytes pcm_data = 1;
+
+  // Sample rate of the input PCM data in Hz. (Default: 16000)
+  optional uint32 sample_rate = 2;
+
+  // Number of audio channels. (Default: 1)
+  optional uint32 channels = 3;
+
+  // Bits per sample for the PCM data. (Default: 16)
+  optional uint32 bits_per_sample = 4;
+
+  // Language of the audio. (Default: auto detect)
+  Language lang = 5;
+
+  // reserved: is_final is controlled by FeedToStreamRequest
+  reserved 6;
+}

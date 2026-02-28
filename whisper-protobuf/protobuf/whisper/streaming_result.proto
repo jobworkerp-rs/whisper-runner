@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package whisper;
+
+// Result from a single streaming chunk processing.
+message WhisperStreamingResult {
+  // Newly confirmed segments since last result.
+  repeated WhisperStreamingSegment new_confirmed_segments = 1;
+
+  // Tentative (uncommitted) text that may change with subsequent chunks.
+  string tentative_text = 2;
+
+  // Current buffer time offset in seconds.
+  double current_offset = 3;
+
+  // Whether this is the final result (stream ended).
+  bool is_final = 4;
+}
+
+// A confirmed text segment with timing.
+message WhisperStreamingSegment {
+  double start = 1;
+  double duration = 2;
+  string text = 3;
+}

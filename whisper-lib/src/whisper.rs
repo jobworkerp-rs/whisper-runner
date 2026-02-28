@@ -30,6 +30,8 @@ pub mod audio;
 pub mod model;
 pub mod multilingual;
 pub mod segment;
+pub mod streaming;
+pub mod token_utils;
 
 // Audio parameters.
 pub const CHUNK_LENGTH: usize = candle_transformers::models::whisper::CHUNK_LENGTH; // seconds

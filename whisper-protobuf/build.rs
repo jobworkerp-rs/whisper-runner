@@ -8,10 +8,13 @@ fn main() {
         )
         .compile_protos(
             &[
+                "protobuf/whisper/language.proto",
                 "protobuf/whisper/whisper_setting.proto",
                 "protobuf/whisper/pcm_arg.proto",
                 "protobuf/whisper/url_arg.proto",
                 "protobuf/whisper/whisper_result.proto",
+                "protobuf/whisper/streaming_arg.proto",
+                "protobuf/whisper/streaming_result.proto",
             ],
             &["protobuf"],
         )

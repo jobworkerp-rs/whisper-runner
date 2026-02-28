@@ -87,6 +87,10 @@ impl Decoder {
         &mut self.model
     }
 
+    pub fn model_ref(&self) -> &WhisperWrapper {
+        &self.model
+    }
+
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
     }
