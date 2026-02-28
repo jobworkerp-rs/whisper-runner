@@ -55,7 +55,7 @@ fn main() -> Result<()> {
         use whisper_protobuf::protobuf::whisper::WhisperArg;
         let req = WhisperArg {
             url: args.input,
-            lang: whisper_protobuf::protobuf::whisper::whisper_arg::Language::Auto as i32,
+            lang: whisper_protobuf::protobuf::whisper::Language::Auto as i32,
             seed: Some(args.seed),
             n_tracks: Some(args.n_tracks),
         };

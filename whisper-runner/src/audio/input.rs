@@ -22,12 +22,12 @@ pub struct AudioNormalizedDecoder {
     sample_buf: Option<AudioBuffer<f32>>,
     pub total_frames: Option<u64>,
     pub current_frame: u64,
-    pub buf_duration_sec: u64,
+    pub buf_duration_sec: f64,
 }
 
 impl AudioNormalizedDecoder {
     // new setup from input file string
-    pub fn new(file: String, buf_duration_sec: u64, n_tracks: usize) -> Result<Self> {
+    pub fn new(file: String, buf_duration_sec: f64, n_tracks: usize) -> Result<Self> {
         let path = std::path::PathBuf::from(file);
         let ext = path.extension().and_then(|ex| ex.to_str());
         // Open the media source.
@@ -43,7 +43,7 @@ impl AudioNormalizedDecoder {
     pub fn new_by_data(
         data: Box<dyn MediaSource>,
         ext: Option<&String>,
-        buf_duration_sec: u64,
+        buf_duration_sec: f64,
         n_track: usize,
     ) -> Result<Self> {
         let mss = MediaSourceStream::new(data, Default::default());
@@ -55,7 +55,7 @@ impl AudioNormalizedDecoder {
     fn setup(
         mss: MediaSourceStream,
         hint: Hint,
-        buf_duration_sec: u64,
+        buf_duration_sec: f64,
         n_track: usize,
     ) -> Result<Self> {
         // Use the default options for metadata and format readers.
@@ -175,7 +175,8 @@ impl AudioNormalizedDecoder {
             self.clear_buffer();
             assert!(!self.is_filled());
         }
-        while let Ok(buf_opt) = self.decode_buffered_next(self.buf_duration_sec) {
+        loop {
+            let buf_opt = self.decode_buffered_next(self.buf_duration_sec)?;
             if buf_opt.is_none() {
                 if let Some(sbuf) = self.sample_buf.as_ref() {
                     if sbuf.frames() > 0 {
@@ -191,7 +192,7 @@ impl AudioNormalizedDecoder {
         Ok(self.sample_buf.as_ref())
     }
     #[inline]
-    fn decode_buffered_next(&mut self, buf_duration_sec: u64) -> Result<Option<&AudioBuffer<f32>>> {
+    fn decode_buffered_next(&mut self, buf_duration_sec: f64) -> Result<Option<&AudioBuffer<f32>>> {
         let decoded = self.decode_next().map_err(|e| {
             tracing::warn!("decode error:{:?}", e);
             e
@@ -206,7 +207,7 @@ impl AudioNormalizedDecoder {
             if self.sample_buf.is_none() {
                 // Create the f32 mono-channel sample buffer.
                 // create buffer that has the enough capacity of buf_duration seconds (extend frame size (times decoded frames()))
-                let total_buf_samples = buf_duration_sec * self.spec.rate as u64;
+                let total_buf_samples = (buf_duration_sec * self.spec.rate as f64) as u64;
                 let real_total_buf_samples =
                     (total_buf_samples / dec.frames() as u64 + 1) * dec.frames() as u64;
                 tracing::debug!(
@@ -300,9 +301,15 @@ impl AudioNormalizedDecoder {
                     // for chained OGG physical streams.
                     return Err(Error::ResetRequired); // unimplemented
                 }
+                Err(Error::IoError(e))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    // Symphonia signals end-of-stream via UnexpectedEof IoError
+                    tracing::trace!("End of audio stream reached");
+                    return Ok(None);
+                }
                 Err(Error::IoError(e)) => {
-                    // when next packet failed to read due to an IO error, consider as end of stream.
-                    tracing::debug!("IO error: {:?}", e);
+                    tracing::warn!("IO error reading audio packet: {:?}", e);
                     return Ok(None);
                 }
                 Err(err) => {

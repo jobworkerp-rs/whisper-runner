@@ -5,11 +5,17 @@ use crate::{
     whisper::Decoder,
 };
 use anyhow::{anyhow, Result};
-use candle_core::Device;
+use candle_core::{Device, Tensor};
+use candle_transformers::models::whisper::Config;
 use candle_wrapper::models::token_id;
 use serde::Deserialize;
 use symphonia::core::io::MediaSource;
-use whisper_lib::whisper::{model::WhisperLoaderImpl, segment::Segment, Task};
+use whisper_lib::whisper::{
+    model::WhisperLoaderImpl,
+    segment::Segment,
+    streaming::WhisperModelForStreaming,
+    Task,
+};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct WhisperParams {
@@ -73,7 +79,7 @@ impl WhisperRunModel {
         ext: Option<&String>,
         params: WhisperParams,
     ) -> Result<Vec<Segment>> {
-        let buf_sec = crate::whisper::CHUNK_LENGTH as u64;
+        let buf_sec = crate::whisper::CHUNK_LENGTH as f64;
         let n_mels = self.decoder.config().num_mel_bins;
         let processor = AudioTensorProcessor::new_by_data(
             self.device.clone(),
@@ -88,7 +94,7 @@ impl WhisperRunModel {
 
     pub fn decode_file(&mut self, input_file: &str, params: WhisperParams) -> Result<Vec<Segment>> {
         let n_mels = self.decoder.config().num_mel_bins;
-        let buf_sec = crate::whisper::CHUNK_LENGTH as u64;
+        let buf_sec = crate::whisper::CHUNK_LENGTH as f64;
         let mut processor = AudioTensorProcessor::new_by_input(
             self.device.clone(),
             input_file.to_owned(),
@@ -159,6 +165,18 @@ impl WhisperRunModel {
         Ok(Self::merge_segs_with_ts(segs))
     }
 
+    pub fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
+    pub fn decoder(&self) -> &Decoder {
+        &self.decoder
+    }
+
+    pub fn decoder_mut(&mut self) -> &mut Decoder {
+        &mut self.decoder
+    }
+
     fn merge_segs_with_ts(segs: Vec<Segment>) -> Vec<Segment> {
         if let Some(last) = segs.last() {
             if !last.has_timestamp_tokens() {
@@ -179,5 +197,44 @@ impl WhisperRunModel {
                 acc
             }
         })
+    }
+}
+
+impl WhisperModelForStreaming for WhisperRunModel {
+    fn encoder_forward(&mut self, mel: &Tensor, flush: bool) -> candle_core::Result<Tensor> {
+        self.decoder.model().encoder_forward(mel, flush)
+    }
+
+    fn decoder_forward(
+        &mut self,
+        x: &Tensor,
+        xa: &Tensor,
+        flush: bool,
+    ) -> candle_core::Result<Tensor> {
+        self.decoder.model().decoder_forward(x, xa, flush)
+    }
+
+    fn decoder_forward_with_cross_attn(
+        &mut self,
+        x: &Tensor,
+        xa: &Tensor,
+        flush: bool,
+        alignment_layer_indices: &[usize],
+    ) -> candle_core::Result<(Tensor, Vec<(usize, Tensor)>)> {
+        self.decoder
+            .model()
+            .decoder_forward_with_cross_attn(x, xa, flush, alignment_layer_indices)
+    }
+
+    fn decoder_final_linear(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        self.decoder.model_ref().decoder_final_linear(x)
+    }
+
+    fn reset_kv_cache(&mut self) {
+        self.decoder.model().reset_kv_cache();
+    }
+
+    fn config(&self) -> &Config {
+        self.decoder.config()
     }
 }

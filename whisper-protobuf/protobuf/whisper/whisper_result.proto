@@ -8,6 +8,6 @@ message WhisperResult {
     double duration = 2;
     string text = 3;
   }
-  // The embedded sentence vectors of the article.
+  // Recognized speech segments with timestamps.
   repeated WhisperSegment segments = 1;
 }

@@ -20,4 +20,43 @@ message WhisperSetting {
 
     // Enable timestamps mode for segment-level timing.
     bool timestamps = 5;
+
+    // Streaming configuration (optional, for run_streaming method).
+    optional StreamingConfig streaming = 10;
+}
+
+enum StreamingPolicy {
+    ALIGN_ATT = 0;
+    LOCAL_AGREEMENT = 1;
+}
+
+enum BufferTrimmingMode {
+    SEGMENT = 0;
+    SENTENCE = 1;
+}
+
+message StreamingConfig {
+    // Minimum chunk duration in seconds before processing. (Default: 1.0)
+    double min_chunk_sec = 1;
+
+    // Maximum audio buffer duration in seconds before trimming. (Default: 15.0)
+    double buffer_trimming_sec = 2;
+
+    // Streaming policy to use. (Default: ALIGN_ATT)
+    StreamingPolicy policy = 3;
+
+    // Stop threshold in mel frames for AlignAtt policy. (Default: 4, ~80ms)
+    uint32 align_att_stop_threshold = 4;
+
+    // Confidence threshold for LocalAgreement policy. (Default: 0.95)
+    float confidence_threshold = 5;
+
+    // Buffer trimming mode. (Default: SEGMENT)
+    BufferTrimmingMode buffer_trimming_mode = 6;
+
+    // Sub-chunk size in seconds for fine-grained audio feeding. (Default: 0.1)
+    double sub_chunk_sec = 7;
+
+    // No-speech probability threshold. (Default: 0.5)
+    float no_speech_threshold = 8;
 }
