@@ -3,6 +3,7 @@
 pub mod align_att;
 pub mod alignment_heads;
 pub mod audio_buffer;
+pub mod dtw;
 pub mod hypothesis_buffer;
 pub mod local_agreement;
 pub mod processor;
@@ -11,7 +12,7 @@ use anyhow::Result;
 use candle_core::Tensor;
 use candle_transformers::models::whisper::Config;
 
-use self::hypothesis_buffer::HypothesisBuffer;
+use self::hypothesis_buffer::{HypothesisBuffer, StreamingToken};
 
 /// Trait abstracting Whisper model operations needed for streaming.
 /// Implemented by WhisperRunModel (in whisper-runner) to avoid circular dependencies.
@@ -70,7 +71,8 @@ pub trait StreamingPolicy: Send + Sync {
     ) -> Result<bool>;
 
     /// Commit tokens from hypothesis buffer based on policy logic.
-    fn commit_tokens(&mut self, hypothesis_buffer: &mut HypothesisBuffer) -> Result<()>;
+    /// Returns newly committed tokens.
+    fn commit_tokens(&mut self, hypothesis_buffer: &mut HypothesisBuffer) -> Result<Vec<StreamingToken>>;
 
     /// Prepare for a new decode call (reset per-call state like rewind tracking).
     fn prepare_decode(&mut self) {}
@@ -81,6 +83,20 @@ pub trait StreamingPolicy: Send + Sync {
     /// Get last computed token frames for timestamp extraction.
     fn last_token_frames(&self) -> Option<&[usize]> {
         None
+    }
+
+    /// Compute DTW-based per-token timestamps from cross-attention weights.
+    /// Returns (start, end) pairs for each content token, or None if unavailable.
+    fn compute_dtw_timestamps(
+        &self,
+        attention_weights: &[(usize, Tensor)],
+        n_content_tokens: usize,
+        prefix_len: usize,
+        time_offset: f64,
+        num_content_frames: usize,
+    ) -> Result<Option<Vec<(f64, f64)>>> {
+        let _ = (attention_weights, n_content_tokens, prefix_len, time_offset, num_content_frames);
+        Ok(None)
     }
 
     /// Policy name for logging.
