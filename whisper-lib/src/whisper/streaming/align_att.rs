@@ -3,8 +3,8 @@
 
 use anyhow::Result;
 use candle_core::{IndexOp, Tensor};
-
-use super::hypothesis_buffer::HypothesisBuffer;
+use super::dtw::{dtw, dtw_path_to_timestamps};
+use super::hypothesis_buffer::{HypothesisBuffer, StreamingToken};
 use super::StreamingPolicy;
 
 /// AlignAtt policy parameters.
@@ -21,6 +21,11 @@ pub struct AlignAttPolicy {
     rewind_threshold: usize,
     /// Last computed token frames from should_stop (for timestamp extraction)
     last_token_frames: Option<Vec<usize>>,
+    /// Confidence threshold for early commit of high-confidence tokens
+    confidence_threshold: Option<f32>,
+    /// True when the last should_stop() detected a rewind (hallucination).
+    /// commit_tokens() discards the decode result instead of committing garbage.
+    last_was_rewind: bool,
 }
 
 impl AlignAttPolicy {
@@ -28,6 +33,7 @@ impl AlignAttPolicy {
         alignment_heads: Vec<(usize, usize)>,
         stop_threshold_frames: usize,
         median_filter_width: usize,
+        confidence_threshold: Option<f32>,
     ) -> Self {
         Self {
             alignment_heads,
@@ -36,6 +42,8 @@ impl AlignAttPolicy {
             last_attend_frame: -1,
             rewind_threshold: 200,
             last_token_frames: None,
+            confidence_threshold,
+            last_was_rewind: false,
         }
     }
 
@@ -128,6 +136,120 @@ impl AlignAttPolicy {
         Ok(Some(avg_frames))
     }
 
+    /// Compute DTW-based per-token timestamps from cross-attention weights.
+    /// Ported from Python timing.py find_alignment().
+    pub fn compute_dtw_timestamps(
+        &self,
+        attention_weights: &[(usize, Tensor)],
+        n_content_tokens: usize,
+        prefix_len: usize,
+        time_offset: f64,
+        num_content_frames: usize,
+    ) -> Result<Option<Vec<(f64, f64)>>> {
+        if attention_weights.is_empty() || n_content_tokens == 0 || num_content_frames == 0 {
+            return Ok(None);
+        }
+
+        let mut head_matrices: Vec<Vec<Vec<f32>>> = Vec::new();
+
+        // Step 1-2: Extract alignment head attention, apply softmax + z-score + median filter
+        for (layer_idx, weights) in attention_weights {
+            let weights_data = weights.to_dtype(candle_core::DType::F32)?;
+            let dims = weights_data.dims4()?;
+            let n_heads = dims.1;
+            let seq_len = dims.2;
+            let source_len = dims.3;
+
+            for &(al, ah) in &self.alignment_heads {
+                if al != *layer_idx || ah >= n_heads {
+                    continue;
+                }
+
+                // Extract (seq_len, source_len) for this head
+                let head_attn = weights_data.i((0, ah, .., ..))?.to_vec2::<f32>()?;
+
+                // Build (n_content_tokens, num_content_frames) matrix
+                let mut matrix = Vec::with_capacity(n_content_tokens);
+                for ci in 0..n_content_tokens {
+                    let t = prefix_len + ci;
+                    if t >= seq_len {
+                        break;
+                    }
+                    let row = &head_attn[t];
+                    let frame_end = num_content_frames.min(source_len);
+
+                    // Z-score normalize
+                    let slice = &row[..frame_end];
+                    let mean: f32 = slice.iter().sum::<f32>() / slice.len().max(1) as f32;
+                    let var: f32 = slice.iter().map(|x| (x - mean).powi(2)).sum::<f32>()
+                        / slice.len().max(1) as f32;
+                    let std = var.sqrt().max(1e-8);
+                    let normalized: Vec<f32> = slice.iter().map(|x| (x - mean) / std).collect();
+
+                    // Median filter
+                    let filtered = median_filter_1d(&normalized, self.median_filter_width);
+                    matrix.push(filtered);
+                }
+                if !matrix.is_empty() {
+                    head_matrices.push(matrix);
+                }
+            }
+        }
+
+        if head_matrices.is_empty() {
+            return Ok(None);
+        }
+
+        // Step 3: Average across heads → (n_tokens, n_frames)
+        let n_tokens = head_matrices[0].len();
+        let n_frames = head_matrices[0].get(0).map(|r| r.len()).unwrap_or(0);
+        if n_tokens == 0 || n_frames == 0 {
+            return Ok(None);
+        }
+
+        let mut avg_matrix: Vec<Vec<f32>> = vec![vec![0.0; n_frames]; n_tokens];
+        for mat in &head_matrices {
+            for (ti, row) in mat.iter().enumerate() {
+                if ti >= n_tokens {
+                    break;
+                }
+                for (fi, &val) in row.iter().enumerate() {
+                    if fi >= n_frames {
+                        break;
+                    }
+                    avg_matrix[ti][fi] += val;
+                }
+            }
+        }
+        let n_heads = head_matrices.len() as f32;
+        for row in &mut avg_matrix {
+            for v in row.iter_mut() {
+                *v /= n_heads;
+            }
+        }
+
+        // Step 4: DTW with negated matrix (high attention = low cost)
+        let neg_matrix: Vec<Vec<f32>> = avg_matrix
+            .iter()
+            .map(|row| row.iter().map(|v| -v).collect())
+            .collect();
+        let (text_indices, time_indices) = dtw(&neg_matrix);
+
+        if text_indices.is_empty() {
+            return Ok(None);
+        }
+
+        // Step 5: Convert DTW path to per-token timestamps
+        let timestamps = dtw_path_to_timestamps(
+            &text_indices,
+            &time_indices,
+            n_tokens,
+            n_frames,
+            time_offset,
+        );
+
+        Ok(Some(timestamps))
+    }
 }
 
 impl StreamingPolicy for AlignAttPolicy {
@@ -152,6 +274,7 @@ impl StreamingPolicy for AlignAttPolicy {
                             "AlignAtt rewind: last={}, current={}, threshold={}",
                             last, frame, self.rewind_threshold,
                         );
+                        self.last_was_rewind = true;
                         // Reset so next call starts fresh
                         self.last_attend_frame = -1;
                         return Ok(true);
@@ -173,26 +296,47 @@ impl StreamingPolicy for AlignAttPolicy {
         }
     }
 
-    fn commit_tokens(&mut self, hypothesis_buffer: &mut HypothesisBuffer) -> Result<()> {
-        // AlignAtt uses LCP-based flush (same as LocalAgreement)
-        // rather than flush_all, to avoid committing everything prematurely
-        hypothesis_buffer.flush();
-        Ok(())
+    fn commit_tokens(&mut self, hypothesis_buffer: &mut HypothesisBuffer) -> Result<Vec<StreamingToken>> {
+        if self.last_was_rewind {
+            tracing::debug!("AlignAtt rewind: discarding decode result, preserving buffer for next round");
+            hypothesis_buffer.discard_new();
+            return Ok(Vec::new());
+        }
+        Ok(hypothesis_buffer.flush_with_confidence(self.confidence_threshold))
     }
 
     fn prepare_decode(&mut self) {
         // Reset per-decode-call state so rewind detection only works
         // within a single decode loop, not across decode calls
         self.last_attend_frame = -1;
+        self.last_was_rewind = false;
     }
 
     fn reset(&mut self) {
         self.last_attend_frame = -1;
         self.last_token_frames = None;
+        self.last_was_rewind = false;
     }
 
     fn last_token_frames(&self) -> Option<&[usize]> {
         self.last_token_frames.as_deref()
+    }
+
+    fn compute_dtw_timestamps(
+        &self,
+        attention_weights: &[(usize, Tensor)],
+        n_content_tokens: usize,
+        prefix_len: usize,
+        time_offset: f64,
+        num_content_frames: usize,
+    ) -> Result<Option<Vec<(f64, f64)>>> {
+        self.compute_dtw_timestamps(
+            attention_weights,
+            n_content_tokens,
+            prefix_len,
+            time_offset,
+            num_content_frames,
+        )
     }
 
     fn name(&self) -> &str {
@@ -249,10 +393,32 @@ mod tests {
 
     #[test]
     fn test_align_att_policy_no_weights() {
-        let mut policy = AlignAttPolicy::new(vec![(3, 1), (3, 5)], 12, 7);
+        let mut policy = AlignAttPolicy::new(vec![(3, 1), (3, 5)], 12, 7, None);
         let result = policy
             .should_stop(&[], &[1, 2, 3], 100)
             .unwrap();
         assert!(!result);
+    }
+
+    #[test]
+    fn test_rewind_flag_initialized_false() {
+        let policy = AlignAttPolicy::new(vec![(3, 1)], 12, 7, None);
+        assert!(!policy.last_was_rewind);
+    }
+
+    #[test]
+    fn test_rewind_flag_reset_by_prepare_decode() {
+        let mut policy = AlignAttPolicy::new(vec![(3, 1)], 12, 7, None);
+        policy.last_was_rewind = true;
+        policy.prepare_decode();
+        assert!(!policy.last_was_rewind);
+    }
+
+    #[test]
+    fn test_rewind_flag_reset_by_reset() {
+        let mut policy = AlignAttPolicy::new(vec![(3, 1)], 12, 7, None);
+        policy.last_was_rewind = true;
+        policy.reset();
+        assert!(!policy.last_was_rewind);
     }
 }

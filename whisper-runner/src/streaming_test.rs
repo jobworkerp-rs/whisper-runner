@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use clap::Parser;
+use command_utils::util::tracing::LoggingConfig;
 use prost::Message;
 use whisper_lib::whisper::streaming::audio_buffer::StreamingResampler;
 use whisper_protobuf::protobuf::whisper::{Language, WhisperStreamingArg, WhisperStreamingResult};
@@ -121,9 +122,18 @@ fn print_stats(confirmed_text: &str, chunk_count: u64, total_elapsed: f64, audio
 fn main() -> Result<()> {
     dotenvy::dotenv().ok();
 
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(async { command_utils::util::tracing::tracing_init_from_env().await })?;
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let log_filename = command_utils::util::tracing::create_filename_with_ip_postfix(
+            "whisper_streaming_test",
+            "log",
+        );
+        let conf = command_utils::util::tracing::load_tracing_config_from_env().unwrap_or_default();
+        command_utils::util::tracing::tracing_init(LoggingConfig {
+            file_name: Some(log_filename),
+            ..conf
+        })
+        .await
+    })?;
 
     let args = Args::parse();
 
@@ -237,8 +247,7 @@ fn run_local_mode(args: &Args) -> Result<()> {
                         if let Some(ref mut r) = resampler {
                             let flushed = r.flush(&[])?;
                             if !flushed.is_empty() {
-                                let arg =
-                                    build_streaming_arg(f32_to_i16_bytes(&flushed), lang);
+                                let arg = build_streaming_arg(f32_to_i16_bytes(&flushed), lang);
                                 let _ = tx.send(arg.encode_to_vec()).await;
                             }
                         }
@@ -309,9 +318,7 @@ async fn ensure_worker(
     channel: Option<String>,
 ) -> Result<jobworkerp_client::jobworkerp::data::WorkerId> {
     use jobworkerp_client::command::to_request;
-    use jobworkerp_client::jobworkerp::data::{
-        QueueType, ResponseType, RetryPolicy, WorkerData,
-    };
+    use jobworkerp_client::jobworkerp::data::{QueueType, ResponseType, RetryPolicy, WorkerData};
     use jobworkerp_client::jobworkerp::service::{RunnerNameRequest, WorkerNameRequest};
 
     let metadata: HashMap<String, String> = HashMap::new();
@@ -333,9 +340,7 @@ async fn ensure_worker(
         .into_inner()
         .data
         .ok_or_else(|| anyhow!("Runner '{}' not found on server", runner_name))?;
-    let runner_id = runner
-        .id
-        .ok_or_else(|| anyhow!("Runner has no id"))?;
+    let runner_id = runner.id.ok_or_else(|| anyhow!("Runner has no id"))?;
     eprintln!("Found runner '{}': id={}", runner_name, runner_id.value);
 
     // 2. Check existing worker - reuse if config matches, otherwise recreate
@@ -469,14 +474,20 @@ async fn run_server_mode(args: &Args) -> Result<()> {
     );
 
     // 1. Connect to server for worker setup (short timeout)
-    let setup_client = JobworkerpClient::new(server_addr.clone(), Some(Duration::from_secs(30))).await?;
+    let setup_client =
+        JobworkerpClient::new(server_addr.clone(), Some(Duration::from_secs(30))).await?;
     eprintln!("Connected to server.");
 
     // 2. Ensure worker exists (delete + create)
     let setting = build_whisper_setting_from_env();
     let runner_settings = setting.encode_to_vec();
-    let worker_id =
-        ensure_worker(&setup_client, &args.runner_name, runner_settings, args.channel.clone()).await?;
+    let worker_id = ensure_worker(
+        &setup_client,
+        &args.runner_name,
+        runner_settings,
+        args.channel.clone(),
+    )
+    .await?;
     drop(setup_client);
 
     // 3. Open audio file and read first chunk

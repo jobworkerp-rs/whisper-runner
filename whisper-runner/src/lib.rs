@@ -473,7 +473,9 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
             config,
         )?;
 
-        // Process initial PCM data if provided (result discarded at setup)
+        // Buffer initial PCM data without running inference.
+        // Inference is deferred to the first receive_stream() call to avoid
+        // pop_committed() consuming tokens that would then be discarded.
         if !args.pcm_data.is_empty() {
             let pcm_params = validate_and_normalize_pcm_args(
                 args.sample_rate,
@@ -482,18 +484,7 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
                 args.pcm_data.len(),
             )?;
             let samples = bytes_to_f32_samples(&args.pcm_data, &pcm_params)?;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                processor.feed_pcm_and_process(&samples)
-            }));
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => return Err(e),
-                Err(panic_info) => {
-                    let msg = panic_payload_to_string(&*panic_info);
-                    tracing::error!("Panic in begin_stream inference: {}", msg);
-                    return Err(anyhow!("inference panicked in begin_stream: {}", msg));
-                }
-            }
+            processor.append_pcm(&samples)?;
         }
 
         self.streaming_processor = Some(processor);
