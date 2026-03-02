@@ -428,6 +428,9 @@ impl StreamingPolicy for AlignAttPolicy {
 ```rust
 pub struct LocalAgreementPolicy {
     /// 高確率トークン即確定の閾値。None=無効
+    /// デフォルト: None (0.0 → 無効)。Python (WhisperLiveKit) と同じくデフォルト無効。
+    /// 有効化するとデコーダのwarm-up期に不安定な断片が即座にcommitされ、
+    /// テキスト重複が発生するため注意（セクション17.1参照）。
     confidence_threshold: Option<f32>,
 }
 
@@ -519,7 +522,7 @@ pub struct StreamingToken {
 |----------|------|
 | `insert(&mut self, new_tokens: Vec<StreamingToken>, offset: f64)` | 新しい推論結果を挿入。committed_in_bufferとのn-gramマッチングで重複排除 |
 | `flush(&mut self) -> Vec<StreamingToken>` | LCPに基づき確定トークンを返却 |
-| `flush_with_confidence(&mut self, threshold: Option<f32>) -> Vec<StreamingToken>` | LCP + 高確率即確定 |
+| `flush_with_confidence(&mut self, threshold: Option<f32>) -> Vec<StreamingToken>` | LCP + 高確率即確定（warm-upガード付き: `committed_in_buffer`が空の間はconfidence commitを抑制。セクション17.1参照） |
 | `pop_committed(&mut self, time: f64)` | 指定時刻以前の確定トークンを除去 |
 | `get_buffer(&self) -> &[StreamingToken]` | 暫定トークンを取得 |
 | `flush_all(&mut self) -> Vec<StreamingToken>` | ストリーム終了時: 残りの全トークンを確定 |
@@ -844,8 +847,8 @@ proto3ではフィールドが未設定の場合、型のゼロ値（`0`, `0.0`,
 | `min_chunk_sec` | `0.0` | `1.0` | `<= 0.0` の場合 |
 | `buffer_trimming_sec` | `0.0` | `15.0` | `<= 0.0` の場合 |
 | `policy` | `ALIGN_ATT (0)` | `ALIGN_ATT` | enum 0がデフォルトのため追加処理不要 |
-| `align_att_stop_threshold` | `0` | `12` | `== 0` の場合 |
-| `confidence_threshold` | `0.0` | `0.95` | `== 0.0` の場合。無効化: `< 0.0` を設定すると `None` に変換（高確率即確定を無効化）。Rust側の `LocalAgreementPolicy.confidence_threshold: Option<f32>` に対応: `<= 0.0` → `None`, `> 0.0` → `Some(value)` |
+| `align_att_stop_threshold` | `0` | `4` | `== 0` の場合 |
+| `confidence_threshold` | `0.0` | `0.0`（無効） | Python (WhisperLiveKit) 互換のデフォルト。`> 0.0` で有効化（例: `0.95`）。有効化時はwarm-upガード付き（セクション17.1参照）。Rust側の `LocalAgreementPolicy.confidence_threshold: Option<f32>` に対応: `<= 0.0` → `None`, `> 0.0` → `Some(value)` |
 | `buffer_trimming_mode` | `SEGMENT (0)` | `SEGMENT` | enum 0がデフォルトのため追加処理不要 |
 
 **proto再生成の手順と影響範囲:**
@@ -1884,3 +1887,90 @@ enum 0がデフォルトのため `ALIGN_ATT` と `SEGMENT` が自然なデフ�
 ユニットテスト（一括vs分割比較、異サンプルレート、pendingバッファ、正弦波テスト）と結合テスト（実音声48kHz→16kHz分割投入）を追加。
 
 → セクション12.1（ユニットテスト）、セクション12.2（結合テスト）に反映
+
+## 17. 既知の課題（未解決）
+
+ストリーミング認識の出力品質に関する既知の課題。バッチ処理（非ストリーミング）では発生しない。
+
+### 17.1 Confidence commitによるwarm-up期の断片重複
+
+**状態**: 対策済み（デフォルト無効化 + warm-upガード）
+
+**現象**: `confidence_threshold > 0.0` を設定した場合、ストリーミング開始直後（デコーダwarm-up期）にデコーダ出力が不安定で、高confidenceと判定された断片が次々にcommitされ、重複テキストが蓄積する。
+
+**例**（`confidence_threshold=0.95`、1秒チャンク、`001-sibutomo.mp3`）:
+```
+無 + 添加のシャボン玉 + 加のシャボン + 添加のシャボ + ン + 無添加のシャボン玉石鹸ならもう安心...
+```
+
+序盤の5つの断片が独立にcommitされ、結合すると「無添加のシャボン玉加のシャボン添加のシャボン」と破壊的な重複が発生する。
+
+**原因**: ストリーミング初期はバッファが短く（1-3秒）デコーダ出力のトークン化が安定しない。LCPマッチではこの不安定さを吸収できるが、confidence commitは高確率トークンを無条件にcommitするため断片が蓄積する。Python（WhisperLiveKit）では `confidence_validation` がデフォルト `False` のため発生しない。
+
+**対策**:
+1. `confidence_threshold` のデフォルトを `0.0`（無効）に変更（Python互換）
+2. `flush_with_confidence()` にwarm-upガードを追加: `committed_in_buffer` が空（LCPで一度もcommitされていない）間はconfidence commitをスキップ
+
+**影響ファイル**: `hypothesis_buffer.rs`（warm-upガード）、`processor.rs`（デフォルト値）
+
+### 17.2 句読点（`!`）の消失 — LCPの構造的限界
+
+**状態**: 未解決
+
+**現象**: バッチ処理では `安心!天然の保湿成分` と認識される箇所が、ストリーミングでは `安心天然の保湿成分` となり `!` が消失する。
+
+**テスト音源**: `001-sibutomo.mp3`（シャボン玉石鹸CM）
+
+**メカニズム**:
+1. ラウンドN: デコーダが `[..., 安心, !, 天然, ...]` を出力 → buffer = `[!, 天然, ...]`
+2. ラウンドN+1: デコーダが `[..., 安心, 天然, ...]` を出力（`!` なし）
+3. LCPマッチ: `buffer[0]="!"` vs `new[0]="天然"` → 不一致 → break
+4. buffer更新: buffer = `[天然, ...]`（`!` が消失）
+
+`!` はデコーダが一部のラウンドでしか出力しないため、LCPの「連続2ラウンドで一致」という確認条件を満たせない。
+
+**confidence commitによる解決の限界**: `confidence_threshold` を有効化すれば `!`（高confidence）を即commitできるが、17.1のwarm-up期問題が再発する。warm-upガードがあっても、LCPで最初のcommitが発生した後はconfidence commitが有効になり、依然としてデコーダが不安定な時期に断片がcommitされるリスクがある。
+
+**改善案**（優先度順）:
+1. **プロンプトコンテキスト強化**: `build_prompt()` で確定済みテキストをデコーダプロンプトに含めることで、デコーダの句読点出力を安定化。現在も200文字の確定テキストをプロンプトに渡しているが、句読点の一貫性向上には不十分な可能性がある
+2. **チャンクサイズ拡大**: `min_chunk_sec` を2-3秒に増やすことで、各ラウンドのコンテキストが長くなりデコーダ出力が安定する（レイテンシーとのトレードオフ）
+3. **ポストプロセッシング**: 確定済みテキストに対して句読点補完ルールを適用（例: 「安心天然の」→「安心！天然の」）。ただしドメイン依存性が高い
+4. **Beam search**: greedy decode（temperature=0）からbeam search に変更し、複数候補の中から句読点付きの解を優先する（計算コスト増大）
+
+### 17.3 デコーダ出力の語彙揺れ（`玉石鹸` → `生石鹸`）
+
+**状態**: 未解決
+
+**現象**: バッチ処理では `シャボン玉石鹸` と正しく認識される語が、ストリーミングでは `シャボン生石鹸` に変化する。
+
+**テスト音源**: `001-sibutomo.mp3`
+
+**原因**: ストリーミングでは音声バッファが短い（数秒単位）ため、デコーダが持つコンテキストが不足し、音響的に類似する語（「玉」と「生」）の間で揺れる。バッファ成長の過程でラウンド4付近で「生石鹸」に切り替わり、LCPで「ン」（「シャボン」の末尾）だけがcommitされた後、次ラウンドで「生石鹸」が安定しcommitされる。
+
+hypothesis bufferレベルでは対処不可能。デコーダ出力自体の改善が必要。
+
+**改善案**:
+1. **プロンプトコンテキスト管理の改善**: 固有名詞や商品名をプロンプトに含める仕組み（ユーザー辞書的機能）
+2. **チャンクサイズ拡大**: より長いコンテキストでデコーダの安定性向上
+3. **Beam search**: 複数候補から語彙的に整合性の高い解を選択
+4. **言語モデルによる後処理**: 確定テキストに対してN-gramやLLMベースの修正を適用
+
+### 17.4 バッファtrim後の末尾重複
+
+**状態**: 対策済み（多層ガード）だが完全ではない
+
+**現象**: バッファトリミング後、デコーダが確定済みテキストの末尾を再生成し、重複がcommitされることがある。
+
+**例**: `0120-0055-95まで` の後に再度 `-0055-95まで` がcommitされる。
+
+**現在の対策（3層ガード）**:
+1. `strip_committed_overlap()`: N-gramサフィックス-プレフィックスマッチ + アンカーサーチ
+2. `strip_post_trim_overlap()`: trim後5ラウンドの積極的な重複検出（containment check）
+3. `text_containment_overlap()`: テキストレベルの部分文字列包含チェック
+
+**残存ケース**: 数字・記号列（`-0055-95`）はアンカーサーチの偽陽性防止フィルタ（全桁数字/記号をスキップ）により検出されず、containment fallbackでも十分なオーバーラップ長に達しない場合がある。
+
+**改善案**:
+1. 数字列に特化したオーバーラップ検出の緩和（偽陽性リスクとのバランス）
+2. バッファtrim時のコンテキストトークン数増加（`max_context_tokens` の拡大）
+3. trim後のガードラウンド数の増加（現在5ラウンド）

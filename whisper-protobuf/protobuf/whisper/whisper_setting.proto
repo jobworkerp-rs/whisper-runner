@@ -21,6 +21,8 @@ message WhisperSetting {
     // Enable timestamps mode for segment-level timing.
     bool timestamps = 5;
 
+    // Fields 6-9 reserved for future non-streaming settings.
+
     // Streaming configuration (optional, for run_streaming method).
     optional StreamingConfig streaming = 10;
 }
@@ -48,7 +50,8 @@ message StreamingConfig {
     // Stop threshold in mel frames for AlignAtt policy. (Default: 4, ~80ms)
     uint32 align_att_stop_threshold = 4;
 
-    // Confidence threshold for LocalAgreement policy. (Default: 0.95)
+    // Confidence threshold for LocalAgreement policy. (Default: 0.0, disabled)
+    // Set > 0.0 to enable (e.g., 0.95). Active only after LCP warm-up.
     float confidence_threshold = 5;
 
     // Buffer trimming mode. (Default: SEGMENT)
