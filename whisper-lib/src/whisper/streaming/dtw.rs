@@ -17,6 +17,11 @@ pub fn dtw(cost_matrix: &[Vec<f32>]) -> (Vec<usize>, Vec<usize>) {
     if m == 0 {
         return (vec![], vec![]);
     }
+    // All rows must have the same column count
+    debug_assert!(
+        cost_matrix.iter().all(|row| row.len() == m),
+        "cost_matrix rows have inconsistent column counts"
+    );
 
     // Accumulated cost matrix
     let mut output = vec![vec![f32::INFINITY; m + 1]; n + 1];

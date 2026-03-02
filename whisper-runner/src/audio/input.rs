@@ -31,7 +31,7 @@ impl AudioNormalizedDecoder {
         let path = std::path::PathBuf::from(file);
         let ext = path.extension().and_then(|ex| ex.to_str());
         // Open the media source.
-        let src = std::fs::File::open(path.as_path().to_str().unwrap())?;
+        let src = std::fs::File::open(path.as_path())?;
         // Create the media source stream.
         let mss = MediaSourceStream::new(Box::new(src), Default::default());
         // Create a probe hint using the file's extension. [Optional]
@@ -310,7 +310,7 @@ impl AudioNormalizedDecoder {
                 }
                 Err(Error::IoError(e)) => {
                     tracing::warn!("IO error reading audio packet: {:?}", e);
-                    return Ok(None);
+                    return Err(Error::IoError(e));
                 }
                 Err(err) => {
                     // A unrecoverable error occurred, halt decoding with error.
@@ -360,10 +360,9 @@ impl AudioNormalizedDecoder {
                     return Ok(Some(abuf));
                 }
                 Err(Error::IoError(e)) => {
-                    // The packet failed to decode due to an IO error, skip the packet.
-                    // continue;
-                    tracing::warn!("IO error: {:?}", e);
-                    return Ok(None);
+                    // Propagate IO errors (disk failure, etc.) instead of silently ignoring
+                    tracing::warn!("IO error during decode: {:?}", e);
+                    return Err(Error::IoError(e));
                 }
                 Err(Error::DecodeError(_)) => {
                     // The packet failed to decode due to invalid data, skip the packet.
@@ -391,7 +390,7 @@ impl AudioNormalizedDecoder {
     //     )?;
     //     Ok(())
     // }
-    // for test (unused usually)
+    #[allow(dead_code)]
     fn _write_wav(&self, out_filename: &String) -> Result<()> {
         let spec = hound::WavSpec {
             channels: 1,

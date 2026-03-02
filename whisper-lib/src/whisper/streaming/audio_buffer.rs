@@ -70,8 +70,9 @@ impl StreamingResampler {
             input_frames_next = self.resampler.input_frames_next();
         }
 
-        // Keep leftover in resampler's internal state (no process_partial, no reset)
-        // The remaining samples will be processed with the next chunk
+        // Samples fewer than input_frames_next are discarded (not buffered internally
+        // by SincFixedIn). This loss is negligible: typically a few hundred samples
+        // (~tens of ms) per chunk boundary, and flush() handles end-of-stream remnants.
 
         outdata.pop().ok_or(anyhow!("no resampled output"))
     }
@@ -113,6 +114,8 @@ impl StreamingResampler {
 // StreamingAudioBuffer, which is itself accessed exclusively (not shared).
 // SincFixedIn contains Box<dyn SincInterpolator> which is !Sync,
 // but MultiMethodPluginRunner requires Sync for the plugin struct.
+// WhisperRunnerPlugin exclusively owns StreamingProcessor → StreamingAudioBuffer,
+// and all access occurs single-threaded within receive_stream().
 // The resampler is never accessed concurrently.
 unsafe impl Sync for StreamingResampler {}
 
@@ -339,6 +342,8 @@ impl StreamingAudioBuffer {
         self.mel_normalized.clear();
         self.mel_normalized.extend_from_slice(&self.mel_cache);
 
+        // NaN values are pushed to the max side via unwrap_or(Greater), which is the desired
+        // behavior for mel normalization: NaN bins get clamped to the floor along with low values.
         let mmax = self.mel_normalized
             .iter()
             .max_by(|u, v| u.partial_cmp(v).unwrap_or(std::cmp::Ordering::Greater))

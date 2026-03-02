@@ -306,24 +306,7 @@ impl StreamingProcessor {
                 "Skipping round: only {} content tokens (min={})",
                 content_count, MIN_CONTENT_TOKENS,
             );
-            let tentative_ids: Vec<u32> = self
-                .hypothesis_buffer
-                .get_tentative()
-                .iter()
-                .map(|t| t.token_id)
-                .collect();
-            let tentative_text = self
-                .tokenizer
-                .decode(&tentative_ids, true)
-                .unwrap_or_default();
-            let current_offset =
-                self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
-            return Ok(Some(StreamingOutput {
-                new_confirmed_segments: Vec::new(),
-                tentative_text,
-                current_offset,
-                is_final: false,
-            }));
+            return Ok(Some(self.build_tentative_output()));
         }
 
         if content_tokens.len() >= 4 {
@@ -336,24 +319,7 @@ impl StreamingProcessor {
                     unique.len(),
                     content_tokens.len(),
                 );
-                let tentative_ids: Vec<u32> = self
-                    .hypothesis_buffer
-                    .get_tentative()
-                    .iter()
-                    .map(|t| t.token_id)
-                    .collect();
-                let tentative_text = self
-                    .tokenizer
-                    .decode(&tentative_ids, true)
-                    .unwrap_or_default();
-                let current_offset =
-                    self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
-                return Ok(Some(StreamingOutput {
-                    new_confirmed_segments: Vec::new(),
-                    tentative_text,
-                    current_offset,
-                    is_final: false,
-                }));
+                return Ok(Some(self.build_tentative_output()));
             }
         }
 
@@ -462,6 +428,7 @@ impl StreamingProcessor {
 
         // Accumulate committed tokens externally (Python's self.committed.extend)
         self.committed.extend(new_committed.clone());
+        self.trim_old_committed();
 
         let mut new_segments = if !new_committed.is_empty() {
             let ids: Vec<u32> = new_committed.iter().map(|t| t.token_id).collect();
@@ -639,18 +606,17 @@ impl StreamingProcessor {
             let tokens_t = tokens_t.unsqueeze(0)?;
             let flush = step == 0;
 
-            let (ys, attn_weights) = if !self.alignment_layer_indices.is_empty() {
+            let ys = if !self.alignment_layer_indices.is_empty() {
                 let (ys, weights) = model.decoder_forward_with_cross_attn(
                     &tokens_t,
                     audio_features,
                     flush,
                     &self.alignment_layer_indices,
                 )?;
-                last_attn_weights = weights.clone();
-                (ys, weights)
+                last_attn_weights = weights;
+                ys
             } else {
-                let ys = model.decoder_forward(&tokens_t, audio_features, flush)?;
-                (ys, Vec::new())
+                model.decoder_forward(&tokens_t, audio_features, flush)?
             };
 
             // Get logits for the last token position
@@ -693,8 +659,8 @@ impl StreamingProcessor {
             }
 
             // AlignAtt stop: check before pushing token (spec 5.6 Step 7e)
-            if !attn_weights.is_empty() {
-                if policy.should_stop(&attn_weights, &tokens, content_frames)? {
+            if !last_attn_weights.is_empty() {
+                if policy.should_stop(&last_attn_weights, &tokens, content_frames)? {
                     tracing::debug!(
                         "AlignAtt should_stop=true at step {}, content_frames={}",
                         step,
@@ -704,10 +670,14 @@ impl StreamingProcessor {
                 }
             }
 
-            // Compute token probability
-            let prob = softmax(&logits, candle_core::D::Minus1)?
-                .i(next_token as usize)?
-                .to_scalar::<f32>()?;
+            // Skip softmax when confidence is not used (threshold <= 0.0)
+            let prob = if self.config.confidence_threshold > 0.0 {
+                softmax(&logits, candle_core::D::Minus1)?
+                    .i(next_token as usize)?
+                    .to_scalar::<f32>()?
+            } else {
+                0.0
+            };
 
             tokens.push(next_token);
             probs.push(prob);
@@ -734,6 +704,41 @@ impl StreamingProcessor {
         }
 
         Ok((tokens, probs, prefix_len, last_attn_weights))
+    }
+
+    /// Build a no-op streaming output with only tentative text (no new confirmed segments).
+    fn build_tentative_output(&self) -> StreamingOutput {
+        let tentative_ids: Vec<u32> = self
+            .hypothesis_buffer
+            .get_tentative()
+            .iter()
+            .map(|t| t.token_id)
+            .collect();
+        let tentative_text = self
+            .tokenizer
+            .decode(&tentative_ids, true)
+            .unwrap_or_default();
+        let current_offset =
+            self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
+        StreamingOutput {
+            new_confirmed_segments: Vec::new(),
+            tentative_text,
+            current_offset,
+            is_final: false,
+        }
+    }
+
+    /// Remove old committed tokens that are no longer referenced by
+    /// build_prompt() (200-char window) or strip_committed_overlap (tail 50 tokens).
+    fn trim_old_committed(&mut self) {
+        // Keep enough tokens for: prompt building + overlap detection margin
+        const OVERLAP_MARGIN: usize = 60; // strip_committed_overlap searches up to 50
+        let keep_min = self.max_context_tokens + OVERLAP_MARGIN;
+        if self.committed.len() <= keep_min {
+            return;
+        }
+        let drain_count = self.committed.len() - keep_min;
+        self.committed.drain(..drain_count);
     }
 
     /// Find a trim point at a sentence boundary (Python's chunk_completed_sentence equivalent).
@@ -1676,9 +1681,10 @@ mod tests {
             }
         }
 
-        // Only 1 sentence — should return None (no penultimate)
+        // 1 sentence: trim at that sentence end (matches find_sentence_trim_point behavior)
         assert_eq!(sentences.len(), 1);
-        assert!(sentences.len() < 2, "single sentence should not yield trim point");
+        let trim_point = sentences[0];
+        assert!((trim_point - 1.2).abs() < 0.01, "trim at single sentence end: {}", trim_point);
     }
 
     #[test]

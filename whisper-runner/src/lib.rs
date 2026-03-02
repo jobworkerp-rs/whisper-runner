@@ -74,10 +74,31 @@ pub extern "C" fn free_multi_method_plugin(ptr: Box<dyn MultiMethodPluginRunner 
     drop(ptr);
 }
 
+fn which_model_name(m: &WhichModel) -> &'static str {
+    match m {
+        WhichModel::Tiny => "tiny",
+        WhichModel::TinyEn => "tiny.en",
+        WhichModel::Base => "base",
+        WhichModel::BaseEn => "base.en",
+        WhichModel::Small => "small",
+        WhichModel::SmallEn => "small.en",
+        WhichModel::Medium => "medium",
+        WhichModel::MediumEn => "medium.en",
+        WhichModel::Large => "large",
+        WhichModel::LargeV2 => "large-v2",
+        WhichModel::LargeV3 => "large-v3",
+        WhichModel::LargeV3Turbo => "large-v3-turbo",
+        WhichModel::DistilMediumEn => "distil-medium.en",
+        WhichModel::DistilLargeV2 => "distil-large-v2",
+        WhichModel::DistilLargeV3 => "distil-large-v3",
+    }
+}
+
 pub struct WhisperRunnerPlugin {
     pub model: Option<Arc<RwLock<WhisperRunModel>>>,
     runtime: Option<tokio::runtime::Runtime>,
     task: Task,
+    model_name: String,
     // Streaming state
     streaming_processor: Option<StreamingProcessor>,
     feed_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
@@ -92,6 +113,7 @@ impl WhisperRunnerPlugin {
             model: None,
             runtime: None,
             task: Task::Transcribe,
+            model_name: "large-v3".to_string(),
             streaming_processor: None,
             feed_rx: None,
             stream_finished: false,
@@ -107,12 +129,15 @@ impl WhisperRunnerPlugin {
         let timestamps = std::env::var("WHISPER_TIMESTAMPS")
             .map(|v| v == "true")
             .unwrap_or(false);
+        let model_name =
+            std::env::var("WHISPER_MODEL").unwrap_or_else(|_| "large-v3".to_string());
         let model = WhisperRunModel::new(task, timestamps)?;
         let runtime = tokio::runtime::Runtime::new()?;
         Ok(Self {
             model: Some(Arc::new(RwLock::new(model))),
             runtime: Some(runtime),
             task,
+            model_name,
             streaming_processor: None,
             feed_rx: None,
             stream_finished: false,
@@ -122,12 +147,10 @@ impl WhisperRunnerPlugin {
     }
     pub fn load_from(&mut self, conf: WhisperSetting) -> Result<()> {
         let task = Self::setting_task_to_task(conf.task());
+        let which = conf.model.map(|v| v.into()).unwrap_or(WhichModel::LargeV3);
+        self.model_name = which_model_name(&which).to_string();
         let model = WhisperRunModel::new_from(
-            &WhisperLoaderImpl::new(
-                conf.use_cpu,
-                conf.quantized,
-                conf.model.map(|v| v.into()).unwrap_or(WhichModel::LargeV3),
-            ),
+            &WhisperLoaderImpl::new(conf.use_cpu, conf.quantized, which),
             task,
             conf.timestamps,
         )?;
@@ -236,6 +259,18 @@ impl WhisperRunnerPlugin {
                     if segments[0] & 0xffc0 == 0xfe80 {
                         return Err(anyhow!("URL resolves to link-local address: {}", v6));
                     }
+                    // Reject ULA (fc00::/7)
+                    if segments[0] & 0xfe00 == 0xfc00 {
+                        return Err(anyhow!("URL resolves to private IPv6 (ULA) address: {}", v6));
+                    }
+                    // Reject IPv4-mapped IPv6 addresses (::ffff:x.x.x.x) that map to private IPv4
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
+                            return Err(anyhow!(
+                                "URL resolves to IPv4-mapped private address: {}", v6
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -274,14 +309,16 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
             .map_err(|e| anyhow!("decode error: {}", e))?;
 
         let task = Self::setting_task_to_task(operation.task());
+        let which = operation
+            .model
+            .map(|v| v.into())
+            .unwrap_or(WhichModel::LargeV3);
+        self.model_name = which_model_name(&which).to_string();
 
         let model_loader = WhisperLoaderImpl::new(
             operation.use_cpu,
             operation.quantized,
-            operation
-                .model
-                .map(|v| v.into())
-                .unwrap_or(WhichModel::LargeV3),
+            which,
         );
         self.streaming_config = operation.streaming.clone();
         self.task = task;
@@ -455,21 +492,20 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
         let config = self.build_streaming_config(language);
 
         // Get tokenizer and device from model
-        let (tokenizer, device, model_name) = {
+        let (tokenizer, device) = {
             let model_guard = model
                 .read()
                 .map_err(|e| anyhow!("failed to lock model: {}", e))?;
             let tokenizer = model_guard.decoder().tokenizer().clone();
             let device = model_guard.device().as_ref().clone();
-            let model_name = std::env::var("WHISPER_MODEL").unwrap_or_else(|_| "large-v3".to_string());
-            (tokenizer, device, model_name)
+            (tokenizer, device)
         };
 
         let mut processor = StreamingProcessor::new(
             model as Arc<RwLock<dyn whisper_lib::whisper::streaming::WhisperModelForStreaming>>,
             tokenizer,
             device,
-            &model_name,
+            &self.model_name,
             config,
         )?;
 
@@ -856,22 +892,20 @@ impl WhisperRunnerPlugin {
 
         let config = self.build_streaming_config(language);
 
-        let (tokenizer, device, model_name) = {
+        let (tokenizer, device) = {
             let model_guard = model
                 .read()
                 .map_err(|e| anyhow!("failed to lock model: {}", e))?;
             let tokenizer = model_guard.decoder().tokenizer().clone();
             let device = model_guard.device().as_ref().clone();
-            let model_name =
-                std::env::var("WHISPER_MODEL").unwrap_or_else(|_| "large-v3".to_string());
-            (tokenizer, device, model_name)
+            (tokenizer, device)
         };
 
         let mut processor = StreamingProcessor::new(
             model as Arc<RwLock<dyn whisper_lib::whisper::streaming::WhisperModelForStreaming>>,
             tokenizer,
             device,
-            &model_name,
+            &self.model_name,
             config,
         )?;
 
