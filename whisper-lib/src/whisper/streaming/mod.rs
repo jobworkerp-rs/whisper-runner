@@ -72,7 +72,10 @@ pub trait StreamingPolicy: Send + Sync {
 
     /// Commit tokens from hypothesis buffer based on policy logic.
     /// Returns newly committed tokens.
-    fn commit_tokens(&mut self, hypothesis_buffer: &mut HypothesisBuffer) -> Result<Vec<StreamingToken>>;
+    fn commit_tokens(
+        &mut self,
+        hypothesis_buffer: &mut HypothesisBuffer,
+    ) -> Result<Vec<StreamingToken>>;
 
     /// Prepare for a new decode call (reset per-call state like rewind tracking).
     fn prepare_decode(&mut self) {}
@@ -95,7 +98,13 @@ pub trait StreamingPolicy: Send + Sync {
         time_offset: f64,
         num_content_frames: usize,
     ) -> Result<Option<Vec<(f64, f64)>>> {
-        let _ = (attention_weights, n_content_tokens, prefix_len, time_offset, num_content_frames);
+        let _ = (
+            attention_weights,
+            n_content_tokens,
+            prefix_len,
+            time_offset,
+            num_content_frames,
+        );
         Ok(None)
     }
 

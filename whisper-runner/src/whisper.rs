@@ -98,11 +98,7 @@ impl Decoder {
     /// Detect language using internal model and tokenizer references,
     /// avoiding split borrow issues at the call site.
     pub fn detect_language(&mut self, mel: &Tensor) -> Result<u32> {
-        whisper_lib::whisper::multilingual::detect_language(
-            &mut self.model,
-            &self.tokenizer,
-            mel,
-        )
+        whisper_lib::whisper::multilingual::detect_language(&mut self.model, &self.tokenizer, mel)
     }
 
     // TODO same as whisper-lib

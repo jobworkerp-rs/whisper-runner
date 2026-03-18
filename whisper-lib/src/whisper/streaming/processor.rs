@@ -12,14 +12,16 @@ use candle_wrapper::models::token_id;
 use tokenizers::Tokenizer;
 
 use super::align_att::AlignAttPolicy;
-use super::alignment_heads::{alignment_layer_indices, fallback_alignment_heads, get_alignment_heads};
+use super::alignment_heads::{
+    alignment_layer_indices, fallback_alignment_heads, get_alignment_heads,
+};
 use super::audio_buffer::StreamingAudioBuffer;
 use super::hypothesis_buffer::{HypothesisBuffer, StreamingToken};
 use super::local_agreement::LocalAgreementPolicy;
 use super::{StreamingOutput, StreamingPolicy, StreamingSegment, WhisperModelForStreaming};
-use crate::whisper::Task;
 use crate::whisper::multilingual::detect_language_with_model;
 use crate::whisper::token_utils::{build_suppress_tokens, resolve_special_tokens};
+use crate::whisper::Task;
 
 /// Configuration for streaming processing.
 pub struct StreamingConfig {
@@ -120,7 +122,13 @@ impl StreamingProcessor {
 
             // Model-based hard limit only; soft limit is 200-char (applied in build_prompt)
             let max_ctx = cfg.max_target_positions.saturating_sub(55);
-            (n_mel, n_decoder_layers, n_decoder_heads, use_align_att, max_ctx)
+            (
+                n_mel,
+                n_decoder_layers,
+                n_decoder_heads,
+                use_align_att,
+                max_ctx,
+            )
         };
 
         // Resolve alignment heads
@@ -227,7 +235,7 @@ impl StreamingProcessor {
         let mut char_count = 0usize;
         let mut start_by_chars = prompt_tokens.len();
         while start_by_chars > 0 {
-            let token_len = prompt_tokens[start_by_chars - 1].text.len();
+            let token_len = prompt_tokens[start_by_chars - 1].text.chars().count();
             if char_count + token_len + 1 > max_chars {
                 break;
             }
@@ -239,10 +247,7 @@ impl StreamingProcessor {
         let start_by_model = prompt_tokens.len().saturating_sub(self.max_context_tokens);
         let start = start_by_chars.max(start_by_model);
 
-        prompt_tokens[start..]
-            .iter()
-            .map(|t| t.token_id)
-            .collect()
+        prompt_tokens[start..].iter().map(|t| t.token_id).collect()
     }
 
     /// Process accumulated audio if enough has been buffered.
@@ -271,16 +276,15 @@ impl StreamingProcessor {
 
             // Language detection on first chunk if needed
             if self.language_token.is_none() && self.config.language.is_none() {
-                let lang_token = detect_language_with_model(
-                    &mut *model_guard,
-                    &self.tokenizer,
-                    &mel,
-                )?;
+                let lang_token =
+                    detect_language_with_model(&mut *model_guard, &self.tokenizer, &mel)?;
                 self.language_token = Some(lang_token);
             }
 
             // Temporarily take policy out to allow mutable access in decode loop
-            let mut policy = self.policy.take()
+            let mut policy = self
+                .policy
+                .take()
                 .ok_or_else(|| anyhow!("policy is not available"))?;
             policy.prepare_decode();
             let result = self.decode_streaming(
@@ -300,11 +304,15 @@ impl StreamingProcessor {
         // Minimum content token guard: very few tokens (e.g., from early AlignAtt stop)
         // have unreliable DTW timestamps — skip entire round to avoid garbage commits.
         const MIN_CONTENT_TOKENS: usize = 8;
-        let content_count = content_tokens.iter().filter(|t| **t != self.eot_token).count();
+        let content_count = content_tokens
+            .iter()
+            .filter(|t| **t != self.eot_token)
+            .count();
         if content_count > 0 && content_count < MIN_CONTENT_TOKENS {
             tracing::debug!(
                 "Skipping round: only {} content tokens (min={})",
-                content_count, MIN_CONTENT_TOKENS,
+                content_count,
+                MIN_CONTENT_TOKENS,
             );
             return Ok(Some(self.build_tentative_output()));
         }
@@ -437,9 +445,7 @@ impl StreamingProcessor {
 
             if !text.is_empty() {
                 let seg_start = new_committed.first().map(|t| t.start).unwrap_or(0.0);
-                let seg_end = new_committed.last()
-                    .map(|t| t.end)
-                    .unwrap_or(seg_start);
+                let seg_end = new_committed.last().map(|t| t.end).unwrap_or(seg_start);
                 let segment = StreamingSegment {
                     start: seg_start,
                     duration: seg_end - seg_start,
@@ -456,10 +462,12 @@ impl StreamingProcessor {
         // Get tentative text
         let tentative = self.hypothesis_buffer.get_tentative();
         let tentative_ids: Vec<u32> = tentative.iter().map(|t| t.token_id).collect();
-        let mut tentative_text = self.tokenizer.decode(&tentative_ids, true).unwrap_or_default();
+        let mut tentative_text = self
+            .tokenizer
+            .decode(&tentative_ids, true)
+            .unwrap_or_default();
 
-        let current_offset =
-            self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
+        let current_offset = self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
 
         // Stalling detection: if no committed tokens for too long, reset
         if !new_committed.is_empty() {
@@ -502,7 +510,10 @@ impl StreamingProcessor {
             // Recompute tentative after trim flushed tokens
             let tentative = self.hypothesis_buffer.get_tentative();
             let tentative_ids: Vec<u32> = tentative.iter().map(|t| t.token_id).collect();
-            tentative_text = self.tokenizer.decode(&tentative_ids, true).unwrap_or_default();
+            tentative_text = self
+                .tokenizer
+                .decode(&tentative_ids, true)
+                .unwrap_or_default();
         }
 
         Ok(Some(StreamingOutput {
@@ -537,8 +548,7 @@ impl StreamingProcessor {
             final_segments.push(segment);
         }
 
-        let current_offset =
-            self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
+        let current_offset = self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
 
         Ok(StreamingOutput {
             new_confirmed_segments: final_segments,
@@ -690,7 +700,9 @@ impl StreamingProcessor {
                     let keep = prefix_len + (decoded_tokens.len() - repeat_len * 2);
                     tracing::debug!(
                         "Repetition detected at step {}: pattern_len={}, truncating to {} tokens",
-                        step, repeat_len, keep,
+                        step,
+                        repeat_len,
+                        keep,
                     );
                     tokens.truncate(keep);
                     probs.truncate(keep);
@@ -718,8 +730,7 @@ impl StreamingProcessor {
             .tokenizer
             .decode(&tentative_ids, true)
             .unwrap_or_default();
-        let current_offset =
-            self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
+        let current_offset = self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
         StreamingOutput {
             new_confirmed_segments: Vec::new(),
             tentative_text,
@@ -745,11 +756,8 @@ impl StreamingProcessor {
     /// Returns the end time of the penultimate sentence if 2+ sentences exist in the buffer.
     fn find_sentence_trim_point(&self) -> Option<f64> {
         let offset = self.audio_buffer.buffer_time_offset();
-        let in_buffer: Vec<&StreamingToken> = self
-            .committed
-            .iter()
-            .filter(|t| t.end > offset)
-            .collect();
+        let in_buffer: Vec<&StreamingToken> =
+            self.committed.iter().filter(|t| t.end > offset).collect();
         if in_buffer.is_empty() {
             return None;
         }
@@ -769,7 +777,9 @@ impl StreamingProcessor {
 
         tracing::debug!(
             "find_sentence_trim_point: in_buffer={}, sentences_found={}, sentence_ends={:?}",
-            in_buffer.len(), sentences.len(), sentences,
+            in_buffer.len(),
+            sentences.len(),
+            sentences,
         );
 
         // Python: chunk at penultimate sentence end (keep last sentence + tentative in buffer).
@@ -841,10 +851,7 @@ impl StreamingProcessor {
 
     /// Aggressive overlap detection used only immediately after buffer trim.
     /// Checks if committed tail text is a prefix of (or contained in) the new committed text.
-    fn strip_post_trim_overlap(
-        &self,
-        new_committed: Vec<StreamingToken>,
-    ) -> Vec<StreamingToken> {
+    fn strip_post_trim_overlap(&self, new_committed: Vec<StreamingToken>) -> Vec<StreamingToken> {
         if new_committed.is_empty() || self.committed.is_empty() {
             return new_committed;
         }
@@ -883,7 +890,9 @@ impl StreamingProcessor {
             if best_suffix_len == 0 {
                 // Reverse check: if entire new_text is contained in committed_tail_text,
                 // all new tokens are duplicates (post-trim re-decode of already committed text)
-                if new_text.chars().count() >= MIN_OVERLAP && committed_tail_text.contains(&new_text) {
+                if new_text.chars().count() >= MIN_OVERLAP
+                    && committed_tail_text.contains(&new_text)
+                {
                     tracing::debug!(
                         "strip_post_trim_overlap: removing all {} tokens (new_text contained in committed)",
                         new_committed.len(),
@@ -910,7 +919,8 @@ impl StreamingProcessor {
             if tokens_to_strip > 0 {
                 tracing::debug!(
                     "strip_post_trim_overlap: removing {} tokens (suffix-prefix, {} chars)",
-                    tokens_to_strip, best_suffix_len,
+                    tokens_to_strip,
+                    best_suffix_len,
                 );
                 return new_committed[tokens_to_strip..].to_vec();
             }
@@ -935,7 +945,8 @@ impl StreamingProcessor {
         if tokens_to_strip > 0 {
             tracing::debug!(
                 "strip_post_trim_overlap: removing {} tokens (full prefix, {} chars)",
-                tokens_to_strip, overlap_chars,
+                tokens_to_strip,
+                overlap_chars,
             );
             new_committed[tokens_to_strip..].to_vec()
         } else {
@@ -1092,7 +1103,7 @@ fn text_suffix_prefix_overlap(
     // Retry without trailing punctuation when strict match fails
     let overlap_chars = if overlap_chars == 0 {
         let trimmed = strip_trailing_punctuation(&committed_text);
-        if trimmed.len() < committed_text.len() {
+        if trimmed.chars().count() < committed_text.chars().count() {
             longest_suffix_prefix_match(trimmed, &new_text)
         } else {
             0
@@ -1263,13 +1274,10 @@ mod tests {
     #[test]
     fn test_strip_committed_overlap_large_overlap() {
         // 20+ token overlap should be detected now that max_ngram cap is removed
-        let committed: Vec<StreamingToken> = (0..30)
-            .map(|i| tok(i, &format!("w{}", i)))
-            .collect();
+        let committed: Vec<StreamingToken> = (0..30).map(|i| tok(i, &format!("w{}", i))).collect();
         // new_committed starts with committed[10..30] (20 tokens overlap) + 5 new
-        let mut new_committed: Vec<StreamingToken> = (10..30)
-            .map(|i| tok(i, &format!("w{}", i)))
-            .collect();
+        let mut new_committed: Vec<StreamingToken> =
+            (10..30).map(|i| tok(i, &format!("w{}", i))).collect();
         new_committed.extend((100..105).map(|i| tok(i, &format!("n{}", i))));
 
         let result = strip_committed_overlap_impl(&committed, new_committed);
@@ -1325,7 +1333,12 @@ mod tests {
             tok(5, "お悩みの方は"),
         ];
         let result = strip_committed_overlap_impl(&committed, new_committed);
-        assert_eq!(result.len(), 2, "expected 2 tokens after text-level dedup: {:?}", result);
+        assert_eq!(
+            result.len(),
+            2,
+            "expected 2 tokens after text-level dedup: {:?}",
+            result
+        );
         assert_eq!(result[0].text, "お肌のことで");
         assert_eq!(result[1].text, "お悩みの方は");
     }
@@ -1353,7 +1366,12 @@ mod tests {
         let new_committed = vec![tok(2, "defgh"), tok(3, "ijk")];
         // suffix-prefix match: "de" (2 chars), but "defgh" is 5 chars → partial → no strip
         let result = strip_committed_overlap_impl(&committed, new_committed);
-        assert_eq!(result.len(), 2, "partial token should not be stripped: {:?}", result);
+        assert_eq!(
+            result.len(),
+            2,
+            "partial token should not be stripped: {:?}",
+            result
+        );
         assert_eq!(result[0].text, "defgh");
     }
 
@@ -1412,7 +1430,12 @@ mod tests {
         let committed = vec![tok(1, "abc"), tok(2, "。")];
         let new_committed = vec![tok(3, "。"), tok(4, "def")];
         let result = strip_committed_overlap_impl(&committed, new_committed);
-        assert_eq!(result.len(), 1, "punctuation overlap via strict match: {:?}", result);
+        assert_eq!(
+            result.len(),
+            1,
+            "punctuation overlap via strict match: {:?}",
+            result
+        );
         assert_eq!(result[0].text, "def");
     }
 
@@ -1449,7 +1472,12 @@ mod tests {
             tok(7, "お試しください"),
         ];
         let result = strip_committed_overlap_impl(&committed, new_committed);
-        assert_eq!(result.len(), 1, "anchor search should remove 4 overlapping tokens: {:?}", result);
+        assert_eq!(
+            result.len(),
+            1,
+            "anchor search should remove 4 overlapping tokens: {:?}",
+            result
+        );
         assert_eq!(result[0].text, "お試しください");
     }
 
@@ -1462,7 +1490,12 @@ mod tests {
         // "です" matches at committed[0], but then "が" != "ので" → match_len=1 < 2
         // suffix-prefix: committed[-1:]="が" vs new[0]="です" → no match
         // Should return all tokens unchanged
-        assert_eq!(result.len(), 3, "single-token anchor should not cause false positive: {:?}", result);
+        assert_eq!(
+            result.len(),
+            3,
+            "single-token anchor should not cause false positive: {:?}",
+            result
+        );
     }
 
     #[test]
@@ -1565,7 +1598,12 @@ mod tests {
         let new_committed = vec![tok(2, "\u{FFFD}ちます"), tok(3, "お肌")];
         let result = strip_committed_overlap_impl(&committed, new_committed);
         // The FFFD token can't be fully covered (4 chars > 3 overlap), so no strip
-        assert_eq!(result.len(), 2, "partial FFFD token not stripped (safe): {:?}", result);
+        assert_eq!(
+            result.len(),
+            2,
+            "partial FFFD token not stripped (safe): {:?}",
+            result
+        );
     }
 
     // --- text_containment_overlap tests ---
@@ -1588,7 +1626,11 @@ mod tests {
         ];
         let result = text_containment_overlap(&committed, &new_committed);
         // "のことでお悩みの方は、ぜひ一度" (14 chars) is contained in committed text
-        assert!(result >= 4, "should strip overlapping tokens: got {}", result);
+        assert!(
+            result >= 4,
+            "should strip overlapping tokens: got {}",
+            result
+        );
     }
 
     #[test]
@@ -1653,7 +1695,11 @@ mod tests {
         let mut sentences: Vec<f64> = Vec::new();
         for token in &tokens {
             let text = token.text.trim();
-            if text.chars().last().map_or(false, |c| sentence_ends.contains(&c)) {
+            if text
+                .chars()
+                .last()
+                .map_or(false, |c| sentence_ends.contains(&c))
+            {
                 sentences.push(token.end);
             }
         }
@@ -1661,7 +1707,11 @@ mod tests {
         assert_eq!(sentences.len(), 2);
         // Penultimate sentence end
         let trim_point = sentences[sentences.len() - 2];
-        assert!((trim_point - 1.2).abs() < 0.01, "trim at first sentence end: {}", trim_point);
+        assert!(
+            (trim_point - 1.2).abs() < 0.01,
+            "trim at first sentence end: {}",
+            trim_point
+        );
     }
 
     #[test]
@@ -1676,7 +1726,11 @@ mod tests {
         let mut sentences: Vec<f64> = Vec::new();
         for token in &tokens {
             let text = token.text.trim();
-            if text.chars().last().map_or(false, |c| sentence_ends.contains(&c)) {
+            if text
+                .chars()
+                .last()
+                .map_or(false, |c| sentence_ends.contains(&c))
+            {
                 sentences.push(token.end);
             }
         }
@@ -1684,7 +1738,11 @@ mod tests {
         // 1 sentence: trim at that sentence end (matches find_sentence_trim_point behavior)
         assert_eq!(sentences.len(), 1);
         let trim_point = sentences[0];
-        assert!((trim_point - 1.2).abs() < 0.01, "trim at single sentence end: {}", trim_point);
+        assert!(
+            (trim_point - 1.2).abs() < 0.01,
+            "trim at single sentence end: {}",
+            trim_point
+        );
     }
 
     #[test]
@@ -1699,12 +1757,20 @@ mod tests {
         let mut sentences: Vec<f64> = Vec::new();
         for token in &tokens {
             let text = token.text.trim();
-            if text.chars().last().map_or(false, |c| sentence_ends.contains(&c)) {
+            if text
+                .chars()
+                .last()
+                .map_or(false, |c| sentence_ends.contains(&c))
+            {
                 sentences.push(token.end);
             }
         }
 
-        assert_eq!(sentences.len(), 0, "no punctuation means no sentence boundaries");
+        assert_eq!(
+            sentences.len(),
+            0,
+            "no punctuation means no sentence boundaries"
+        );
     }
 
     // --- strip_committed_overlap_impl containment integration ---

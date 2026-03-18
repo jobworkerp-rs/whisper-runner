@@ -109,10 +109,7 @@ const LANGUAGES: [(&str, &str); 99] = [
 ];
 
 /// Shared language detection logic that operates on pre-computed logits tensor.
-fn select_language(
-    tokenizer: &Tokenizer,
-    logits: &Tensor,
-) -> Result<u32> {
+fn select_language(tokenizer: &Tokenizer, logits: &Tensor) -> Result<u32> {
     let language_token_ids = LANGUAGES
         .iter()
         .map(|(t, _)| token_id(tokenizer, &format!("<|{t}|>")))

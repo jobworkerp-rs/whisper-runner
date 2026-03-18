@@ -23,8 +23,7 @@ pub struct SpecialTokens {
 /// Resolve special token IDs from the tokenizer.
 pub fn resolve_special_tokens(tokenizer: &Tokenizer) -> Result<SpecialTokens> {
     let sot_token = token_id(tokenizer, SOT_TOKEN)?;
-    let sot_prev_token = token_id(tokenizer, "<|startofprev|>")
-        .unwrap_or(sot_token); // fallback to sot if not found
+    let sot_prev_token = token_id(tokenizer, "<|startofprev|>").unwrap_or(sot_token); // fallback to sot if not found
     let transcribe_token = token_id(tokenizer, TRANSCRIBE_TOKEN)?;
     let translate_token = token_id(tokenizer, TRANSLATE_TOKEN)?;
     let eot_token = token_id(tokenizer, EOT_TOKEN)?;
@@ -59,9 +58,7 @@ pub fn build_suppress_tokens(
     let no_timestamps_token = token_id(tokenizer, NO_TIMESTAMPS_TOKEN)?;
     let suppress_tokens: Vec<f32> = (0..config.vocab_size as u32)
         .map(|i| {
-            if config.suppress_tokens.contains(&i)
-                || timestamps && i == no_timestamps_token
-            {
+            if config.suppress_tokens.contains(&i) || timestamps && i == no_timestamps_token {
                 f32::NEG_INFINITY
             } else {
                 0f32
@@ -98,9 +95,7 @@ mod tests {
         let timestamps = true;
         let suppress_tokens: Vec<f32> = (0..config.vocab_size as u32)
             .map(|i| {
-                if config.suppress_tokens.contains(&i)
-                    || timestamps && i == no_timestamps_token
-                {
+                if config.suppress_tokens.contains(&i) || timestamps && i == no_timestamps_token {
                     f32::NEG_INFINITY
                 } else {
                     0f32

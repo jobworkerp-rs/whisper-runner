@@ -36,8 +36,7 @@ struct Args {
     #[arg(long, default_value = "Whisper")]
     runner_name: String,
 
-    /// Channel name for the worker (must have concurrency=1 on the server).
-    /// Required for FeedToStream. If omitted, uses the default channel.
+    /// Channel name for the worker. If omitted, uses the default channel.
     #[arg(long)]
     channel: Option<String>,
 }
@@ -196,8 +195,8 @@ fn run_local_mode(args: &Args) -> Result<()> {
 
     // 5. Setup feed channel
     let tx = plugin
-        .setup_feed_channel(Some("run_streaming"))
-        .ok_or_else(|| anyhow!("setup_feed_channel returned None"))?;
+        .setup_client_stream_channel(Some("run_streaming"))
+        .ok_or_else(|| anyhow!("setup_client_stream_channel returned None"))?;
 
     // 6. Encode initial chunk
     let lang = parse_language(&args.language);
@@ -401,7 +400,7 @@ async fn ensure_worker(
         response_type: ResponseType::Direct as i32,
         store_success: false,
         store_failure: true,
-        use_static: true, // required for FeedToStream
+        use_static: true, // Whisper model is heavy; pool runner instances
         broadcast_results: true,
     };
 
@@ -456,11 +455,11 @@ fn build_whisper_setting_from_env() -> whisper_protobuf::protobuf::whisper::Whis
 
 async fn run_server_mode(args: &Args) -> Result<()> {
     use jobworkerp_client::client::JobworkerpClient;
-    use jobworkerp_client::command::to_request;
     use jobworkerp_client::jobworkerp::data::result_output_item::Item;
-    use jobworkerp_client::jobworkerp::data::JobId;
+    use jobworkerp_client::jobworkerp::data::{FeedDataTransport, JobId};
+    use jobworkerp_client::jobworkerp::service::client_stream_request::Request;
     use jobworkerp_client::jobworkerp::service::job_request::Worker;
-    use jobworkerp_client::jobworkerp::service::{FeedToStreamRequest, JobRequest};
+    use jobworkerp_client::jobworkerp::service::{ClientStreamRequest, JobRequest};
 
     let server_addr = args.server.as_ref().unwrap().clone();
 
@@ -491,7 +490,6 @@ async fn run_server_mode(args: &Args) -> Result<()> {
     drop(setup_client);
 
     // 3. Open audio file and read first chunk
-    let metadata: HashMap<String, String> = HashMap::new();
     let mut audio_dec = AudioNormalizedDecoder::new(args.input.clone(), args.chunk_sec, 0)?;
 
     let first_buf = audio_dec
@@ -530,7 +528,7 @@ async fn run_server_mode(args: &Args) -> Result<()> {
     let initial_arg = build_streaming_arg(f32_to_i16_bytes(&first_resampled), lang);
     let initial_bytes = initial_arg.encode_to_vec();
 
-    // 5. Enqueue for stream
+    // 5. Build client stream: first message is job_request, then feed_data chunks
     let job_req = JobRequest {
         worker: Some(Worker::WorkerId(worker_id)),
         args: initial_bytes,
@@ -539,35 +537,24 @@ async fn run_server_mode(args: &Args) -> Result<()> {
         ..Default::default()
     };
 
-    let response = client
-        .job_client()
-        .await
-        .enqueue_for_stream(to_request(&metadata, job_req)?)
-        .await
-        .map_err(|e| anyhow!("enqueue_for_stream failed: {}", e))?;
-
-    // Extract job_id from response metadata
-    let meta_map = response.metadata().clone();
-    let job_id = meta_map
-        .get_bin("x-job-id-bin")
-        .and_then(|v| v.to_bytes().ok())
-        .and_then(|bytes| JobId::decode(bytes.as_ref()).ok())
-        .ok_or_else(|| anyhow!("failed to extract job_id from response metadata"))?;
-
-    eprintln!("Job enqueued: id={}", job_id.value);
-
-    let mut streaming = response.into_inner();
-
-    let total_start = Instant::now();
     let chunk_sec = args.chunk_sec;
 
-    // 6. Feed task: send audio chunks via FeedToStream
-    let feed_client = client.clone();
-    let feed_job_id = job_id.clone();
+    let (req_tx, req_rx) = tokio::sync::mpsc::channel::<ClientStreamRequest>(32);
+
+    // 6. Feed task: send job_request first, then audio chunks via client stream
     let feed_handle = tokio::spawn(async move {
+        // Send job_request as the first message on the stream
+        if let Err(e) = req_tx
+            .send(ClientStreamRequest {
+                request: Some(Request::JobRequest(job_req)),
+            })
+            .await
+        {
+            tracing::warn!("Failed to send job_request: {}", e);
+            return Ok::<u64, anyhow::Error>(0);
+        }
+
         let mut chunk_count: u64 = 1; // first chunk sent as initial arg
-        let metadata: HashMap<String, String> = HashMap::new();
-        let mut feed_job_client = feed_client.job_client().await;
 
         loop {
             let buf_opt = audio_dec.decode_buffered_fill_next(None);
@@ -581,17 +568,17 @@ async fn run_server_mode(args: &Args) -> Result<()> {
                     };
 
                     let arg = build_streaming_arg(f32_to_i16_bytes(&resampled), lang);
-                    let feed_req = FeedToStreamRequest {
-                        job_id: Some(feed_job_id.clone()),
-                        data: arg.encode_to_vec(),
-                        is_final: false,
+                    let feed_msg = ClientStreamRequest {
+                        request: Some(Request::FeedData(FeedDataTransport {
+                            data: arg.encode_to_vec(),
+                            is_final: false,
+                        })),
                     };
 
-                    feed_job_client
-                        .feed_to_stream(to_request(&metadata, feed_req)?)
-                        .await
-                        .map_err(|e| anyhow!("feed_to_stream failed: {}", e))?;
-
+                    if req_tx.send(feed_msg).await.is_err() {
+                        eprintln!("Client stream channel closed unexpectedly");
+                        break;
+                    }
                     chunk_count += 1;
 
                     // Simulate real-time playback
@@ -603,33 +590,49 @@ async fn run_server_mode(args: &Args) -> Result<()> {
                         let flushed = r.flush(&[]).map_err(|e| anyhow!("{}", e))?;
                         if !flushed.is_empty() {
                             let arg = build_streaming_arg(f32_to_i16_bytes(&flushed), lang);
-                            let feed_req = FeedToStreamRequest {
-                                job_id: Some(feed_job_id.clone()),
-                                data: arg.encode_to_vec(),
-                                is_final: false,
-                            };
-                            feed_job_client
-                                .feed_to_stream(to_request(&metadata, feed_req)?)
+                            if let Err(e) = req_tx
+                                .send(ClientStreamRequest {
+                                    request: Some(Request::FeedData(FeedDataTransport {
+                                        data: arg.encode_to_vec(),
+                                        is_final: false,
+                                    })),
+                                })
                                 .await
-                                .map_err(|e| anyhow!("feed_to_stream (flush) failed: {}", e))?;
+                            {
+                                tracing::warn!("Failed to send flush data: {}", e);
+                            }
                         }
                     }
 
                     // Send final signal
-                    let final_req = FeedToStreamRequest {
-                        job_id: Some(feed_job_id.clone()),
-                        data: vec![],
-                        is_final: true,
-                    };
-                    feed_job_client
-                        .feed_to_stream(to_request(&metadata, final_req)?)
+                    if let Err(e) = req_tx
+                        .send(ClientStreamRequest {
+                            request: Some(Request::FeedData(FeedDataTransport {
+                                data: vec![],
+                                is_final: true,
+                            })),
+                        })
                         .await
-                        .map_err(|e| anyhow!("feed_to_stream (final) failed: {}", e))?;
+                    {
+                        tracing::warn!("Failed to send final signal: {}", e);
+                    }
 
                     break;
                 }
                 Err(e) => {
                     eprintln!("Audio decode error: {}", e);
+                    // Send final signal to close the stream cleanly
+                    if let Err(send_err) = req_tx
+                        .send(ClientStreamRequest {
+                            request: Some(Request::FeedData(FeedDataTransport {
+                                data: vec![],
+                                is_final: true,
+                            })),
+                        })
+                        .await
+                    {
+                        tracing::warn!("Failed to send final signal after error: {}", send_err);
+                    }
                     break;
                 }
             }
@@ -637,7 +640,35 @@ async fn run_server_mode(args: &Args) -> Result<()> {
         Ok::<u64, anyhow::Error>(chunk_count)
     });
 
-    // 7. Receive loop
+    // 7. Open bidirectional stream
+    // NOTE: The feed_handle task above may finish sending all chunks (including is_final)
+    // before enqueue_with_client_stream is called. This is safe because the mpsc channel
+    // buffers messages, so the receiver will consume them when it starts reading.
+    let req_stream = tokio_stream::wrappers::ReceiverStream::new(req_rx);
+    let response = client
+        .job_client()
+        .await
+        .enqueue_with_client_stream(req_stream)
+        .await
+        .map_err(|e| anyhow!("enqueue_with_client_stream failed: {}", e))?;
+
+    // Extract job_id from response metadata
+    let meta_map = response.metadata().clone();
+    let job_id = meta_map
+        .get_bin("x-job-id-bin")
+        .and_then(|v| v.to_bytes().ok())
+        .and_then(|bytes| JobId::decode(bytes.as_ref()).ok());
+    if let Some(ref jid) = job_id {
+        eprintln!("Job enqueued: id={}", jid.value);
+    } else {
+        tracing::warn!("Could not extract job_id from response metadata");
+    }
+
+    let mut streaming = response.into_inner();
+
+    let total_start = Instant::now();
+
+    // 8. Receive loop
     let mut confirmed_text = String::new();
     let mut last_tentative_text = String::new();
     let mut received_final = false;
@@ -682,7 +713,7 @@ async fn run_server_mode(args: &Args) -> Result<()> {
         confirmed_text.push_str(&last_tentative_text);
     }
 
-    // 8. Wait for feed task and show stats
+    // 9. Wait for feed task and show stats
     let chunk_count = feed_handle
         .await
         .map_err(|e| anyhow!("feed task panicked: {}", e))??;

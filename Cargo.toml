@@ -15,6 +15,9 @@ members = [
     "whisper-lib",
     "whisper-runner",
 ]
+exclude = [
+    "modules/candle",
+]
 
 [profile.release]
 # Tell `rustc` to optimize for small code size.
@@ -33,15 +36,15 @@ base64 = "0.22"
 bincode = "2"
 byteorder = "1"
 bytes = "1"
-candle-core = { git = "https://github.com/sutr-app/candle.git", rev = "bf85264fe47388e97ddbc93efc2a539e8f950193" }
-candle-datasets = { git = "https://github.com/sutr-app/candle.git", rev = "bf85264fe47388e97ddbc93efc2a539e8f950193" }
-candle-nn = { git = "https://github.com/sutr-app/candle.git", rev = "bf85264fe47388e97ddbc93efc2a539e8f950193" }
-candle-transformers = { git = "https://github.com/sutr-app/candle.git", rev = "bf85264fe47388e97ddbc93efc2a539e8f950193" }
+candle-core = { git = "https://github.com/sutr-app/candle.git",         rev = "aaf3b97ec6f88d90123fe1266e17545beace0047" }
+candle-datasets = { git = "https://github.com/sutr-app/candle.git",     rev = "aaf3b97ec6f88d90123fe1266e17545beace0047" }
+candle-nn = { git = "https://github.com/sutr-app/candle.git",           rev = "aaf3b97ec6f88d90123fe1266e17545beace0047" }
+candle-transformers = { git = "https://github.com/sutr-app/candle.git", rev = "aaf3b97ec6f88d90123fe1266e17545beace0047" }
 clap = { version = "4", features = ["derive"] }
 debug_stub_derive = "0.3"
 dotenvy = "0.15"
 envy = "0.4"
-hf-hub = { version = "0.4", features = ["tokio"] }
+hf-hub = { version = "0.5", features = ["tokio"] }
 hound = "3"
 image = { version = "0.25", default-features = false, features = [
     "jpeg",
@@ -70,9 +73,16 @@ tempfile = "3.8"
 thiserror = "2"
 tokenizers = { version = "0.22", features = ["onig"] }
 tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
 tracing = "0.1"
 tracing-chrome = "0.7"
 tracing-subscriber = "0.3"
 tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
 url = "2"
-zip = { version = "4", default-features = false }
+zip = { version = "8", default-features = false }
+
+#[patch."https://github.com/sutr-app/candle.git"]
+#candle-core = { path = "modules/candle/candle-core" }
+#candle-datasets = { path = "modules/candle/candle-datasets" }
+#candle-nn = { path = "modules/candle/candle-nn" }
+#candle-transformers = { path = "modules/candle/candle-transformers" }

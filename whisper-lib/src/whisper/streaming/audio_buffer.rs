@@ -165,10 +165,11 @@ impl StreamingAudioBuffer {
         };
 
         let mel_bytes = match n_mel {
-            80 => include_bytes!("../../../../whisper-runner/resources/melfilters.bytes").as_slice(),
-            128 => {
-                include_bytes!("../../../../whisper-runner/resources/melfilters128.bytes").as_slice()
+            80 => {
+                include_bytes!("../../../../whisper-runner/resources/melfilters.bytes").as_slice()
             }
+            128 => include_bytes!("../../../../whisper-runner/resources/melfilters128.bytes")
+                .as_slice(),
             _ => return Err(anyhow!("unsupported n_mel: {}", n_mel)),
         };
         let mut mel_filters = vec![0f32; mel_bytes.len() / 4];
@@ -344,7 +345,8 @@ impl StreamingAudioBuffer {
 
         // NaN values are pushed to the max side via unwrap_or(Greater), which is the desired
         // behavior for mel normalization: NaN bins get clamped to the floor along with low values.
-        let mmax = self.mel_normalized
+        let mmax = self
+            .mel_normalized
             .iter()
             .max_by(|u, v| u.partial_cmp(v).unwrap_or(std::cmp::Ordering::Greater))
             .copied()
@@ -501,13 +503,18 @@ mod tests {
             assert!(
                 (a - b).abs() < 1e-5,
                 "mel mismatch at index {}: incremental={}, full={}",
-                i, a, b,
+                i,
+                a,
+                b,
             );
         }
 
         // Verify first mel is smaller than second
         let dims1 = mel1.dims3().unwrap();
-        assert!(dims1.2 < inc_dims.2, "more audio should produce more frames");
+        assert!(
+            dims1.2 < inc_dims.2,
+            "more audio should produce more frames"
+        );
     }
 
     #[test]
@@ -525,15 +532,8 @@ mod tests {
             mel_bytes,
             &mut mel_filters,
         );
-        let original_mel = log_mel_spectrogram_(
-            &samples,
-            &mel_filters,
-            N_FFT,
-            HOP_LENGTH,
-            80,
-            false,
-            1,
-        );
+        let original_mel =
+            log_mel_spectrogram_(&samples, &mel_filters, N_FFT, HOP_LENGTH, 80, false, 1);
         let original_len = original_mel.len() / 80;
 
         // Our incremental version
@@ -545,13 +545,19 @@ mod tests {
         let our_data: Vec<f32> = mel_tensor.flatten_all().unwrap().to_vec1().unwrap();
 
         assert_eq!(dims.2, original_len, "frame count must match original");
-        assert_eq!(our_data.len(), original_mel.len(), "total mel size must match");
+        assert_eq!(
+            our_data.len(),
+            original_mel.len(),
+            "total mel size must match"
+        );
 
         for (i, (a, b)) in our_data.iter().zip(original_mel.iter()).enumerate() {
             assert!(
                 (a - b).abs() < 1e-5,
                 "mel mismatch vs original at index {}: ours={}, original={}",
-                i, a, b,
+                i,
+                a,
+                b,
             );
         }
     }

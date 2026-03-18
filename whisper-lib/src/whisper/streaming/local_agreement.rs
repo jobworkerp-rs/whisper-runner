@@ -20,7 +20,9 @@ impl LocalAgreementPolicy {
         } else {
             None
         };
-        Self { confidence_threshold: threshold }
+        Self {
+            confidence_threshold: threshold,
+        }
     }
 }
 
@@ -35,7 +37,10 @@ impl StreamingPolicy for LocalAgreementPolicy {
         Ok(false)
     }
 
-    fn commit_tokens(&mut self, hypothesis_buffer: &mut HypothesisBuffer) -> Result<Vec<StreamingToken>> {
+    fn commit_tokens(
+        &mut self,
+        hypothesis_buffer: &mut HypothesisBuffer,
+    ) -> Result<Vec<StreamingToken>> {
         Ok(hypothesis_buffer.flush_with_confidence(self.confidence_threshold))
     }
 
