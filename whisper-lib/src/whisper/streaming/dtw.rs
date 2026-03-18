@@ -158,10 +158,7 @@ mod tests {
     #[test]
     fn test_dtw_rectangular() {
         // 2 tokens, 4 frames: tokens should map to frames
-        let cost = vec![
-            vec![0.0, 0.1, 1.0, 1.0],
-            vec![1.0, 1.0, 0.1, 0.0],
-        ];
+        let cost = vec![vec![0.0, 0.1, 1.0, 1.0], vec![1.0, 1.0, 0.1, 0.0]];
         let (text_idx, time_idx) = dtw(&cost);
         // Path should go through both tokens
         assert!(!text_idx.is_empty());
@@ -226,7 +223,10 @@ mod tests {
             assert!(
                 ts[i].0 <= ts[i - 1].1 + 1e-9,
                 "gap between token {} end={} and token {} start={}",
-                i - 1, ts[i - 1].1, i, ts[i].0,
+                i - 1,
+                ts[i - 1].1,
+                i,
+                ts[i].0,
             );
         }
     }
@@ -263,13 +263,22 @@ mod tests {
         // 3 tokens attending to different frame regions in 10 frames
         let mut attn: Vec<Vec<f32>> = vec![vec![0.01; 10]; 3];
         // Token 0 attends to frames 0-2
-        for f in 0..3 { attn[0][f] = 0.8; }
+        for f in 0..3 {
+            attn[0][f] = 0.8;
+        }
         // Token 1 attends to frames 3-5
-        for f in 3..6 { attn[1][f] = 0.8; }
+        for f in 3..6 {
+            attn[1][f] = 0.8;
+        }
         // Token 2 attends to frames 6-9
-        for f in 6..10 { attn[2][f] = 0.8; }
+        for f in 6..10 {
+            attn[2][f] = 0.8;
+        }
 
-        let neg: Vec<Vec<f32>> = attn.iter().map(|r| r.iter().map(|v| -v).collect()).collect();
+        let neg: Vec<Vec<f32>> = attn
+            .iter()
+            .map(|r| r.iter().map(|v| -v).collect())
+            .collect();
         let (text_idx, time_idx) = dtw(&neg);
         let ts = dtw_path_to_timestamps(&text_idx, &time_idx, 3, 10, 0.0);
 

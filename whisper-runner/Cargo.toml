@@ -51,6 +51,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokenizers = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
+tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true, features = ["log"] }
 tracing-chrome = { workspace = true }

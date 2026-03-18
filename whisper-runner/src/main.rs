@@ -6,7 +6,10 @@ use serde::Deserialize;
 use url::Url;
 use whisper_lib::whisper::{model::WhisperLoaderImpl, Task};
 use whisper_protobuf::protobuf::whisper::whisper_result::WhisperSegment;
-use whisper_runner::{runner::{WhisperParams, WhisperRunModel}, WhisperSegmentWriter};
+use whisper_runner::{
+    runner::{WhisperParams, WhisperRunModel},
+    WhisperSegmentWriter,
+};
 
 #[derive(Parser, Debug, Deserialize, Clone)]
 #[command(author, version, about, long_about = None)]

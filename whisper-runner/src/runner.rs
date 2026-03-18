@@ -11,10 +11,7 @@ use candle_wrapper::models::token_id;
 use serde::Deserialize;
 use symphonia::core::io::MediaSource;
 use whisper_lib::whisper::{
-    model::WhisperLoaderImpl,
-    segment::Segment,
-    streaming::WhisperModelForStreaming,
-    Task,
+    model::WhisperLoaderImpl, segment::Segment, streaming::WhisperModelForStreaming, Task,
 };
 
 #[derive(Debug, Deserialize, Clone)]

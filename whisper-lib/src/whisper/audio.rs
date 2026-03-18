@@ -182,8 +182,7 @@ pub fn compute_mel_frames_range(
         let mut fft_out: Vec<f32> = fft(&fft_in);
 
         for j in 0..fft_size {
-            fft_out[j] =
-                fft_out[2 * j] * fft_out[2 * j] + fft_out[2 * j + 1] * fft_out[2 * j + 1];
+            fft_out[j] = fft_out[2 * j] * fft_out[2 * j] + fft_out[2 * j + 1] * fft_out[2 * j + 1];
         }
         for j in 1..fft_size / 2 {
             let v = fft_out[fft_size - j];

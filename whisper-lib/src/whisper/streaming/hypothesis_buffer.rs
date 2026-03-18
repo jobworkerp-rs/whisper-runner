@@ -66,7 +66,8 @@ impl HypothesisBuffer {
                     if idx > 0 {
                         tracing::debug!(
                             "time-trim: last_committed_time={:.3}, trimming {} prefix tokens",
-                            self.last_committed_time, idx,
+                            self.last_committed_time,
+                            idx,
                         );
                     }
                     tokens[idx..].to_vec()
@@ -74,7 +75,8 @@ impl HypothesisBuffer {
                 None => {
                     tracing::debug!(
                         "time-trim: all {} tokens within committed time {:.3}",
-                        tokens.len(), self.last_committed_time,
+                        tokens.len(),
+                        self.last_committed_time,
                     );
                     Vec::new()
                 }
@@ -367,7 +369,9 @@ fn strip_committed_prefix(
             if matches {
                 tracing::debug!(
                     "insert: anchor match (len={}) at position {}, stripping {} tokens",
-                    anchor_len, i, i + anchor_len,
+                    anchor_len,
+                    i,
+                    i + anchor_len,
                 );
                 return new_tokens[i + anchor_len..].to_vec();
             }
@@ -469,8 +473,8 @@ mod tests {
         buf.flush();
         buf.insert(vec![tok(1, "A"), tok(2, "B"), tok(3, "C")]);
         let committed = buf.flush();
-        assert_eq!(committed.len(), 3); // A, B, C all committed
-        // buffer is now empty
+        // A, B, C all committed; buffer is now empty
+        assert_eq!(committed.len(), 3);
 
         // New tokens start with B which overlaps committed tail
         // n-gram dedup should remove the overlap
@@ -525,7 +529,11 @@ mod tests {
         buf.flush();
 
         buf.trim_committed_before(1.5);
-        assert_eq!(buf.committed_in_buffer.len(), 3, "min_keep should prevent trimming small buffers");
+        assert_eq!(
+            buf.committed_in_buffer.len(),
+            3,
+            "min_keep should prevent trimming small buffers"
+        );
     }
 
     #[test]
@@ -729,7 +737,12 @@ mod tests {
             tok_timed(2, "B", 3.0, 4.0),
             tok_timed(3, "C", 4.0, 5.0),
         ]);
-        assert_eq!(buf.new.len(), 2, "B at boundary should be preserved: {:?}", buf.new);
+        assert_eq!(
+            buf.new.len(),
+            2,
+            "B at boundary should be preserved: {:?}",
+            buf.new
+        );
         assert_eq!(buf.new[0].token_id, 2);
         assert_eq!(buf.new[0].text, "B");
         assert_eq!(buf.new[1].token_id, 3);
@@ -747,14 +760,14 @@ mod tests {
         // Round 2: decoder outputs [A, B, X, Y] — C,D changed to X,Y
         buf.insert(vec![tok(1, "A"), tok(2, "B"), tok(10, "X"), tok(11, "Y")]);
         let committed = buf.flush();
-        assert_eq!(committed.len(), 2); // A, B confirmed
-        // buffer = [X, Y]
+        // A, B confirmed; buffer = [X, Y]
+        assert_eq!(committed.len(), 2);
 
         // Round 3: decoder outputs [X, Y, Z]
         buf.insert(vec![tok(10, "X"), tok(11, "Y"), tok(12, "Z")]);
         let committed = buf.flush();
-        assert_eq!(committed.len(), 2); // X, Y confirmed
-        // buffer = [Z]
+        // X, Y confirmed; buffer = [Z]
+        assert_eq!(committed.len(), 2);
 
         assert_eq!(buf.get_committed().len(), 4); // A, B, X, Y
     }
@@ -812,16 +825,21 @@ mod tests {
 
         // Decoder re-produces with overlap: C appears again after start-based time-trim
         buf.insert(vec![
-            tok_timed(1, "A", 0.0, 1.0),   // trimmed (start=0.0 <= 2.9)
-            tok_timed(2, "B", 1.0, 3.5),   // trimmed (start=1.0 <= 2.9)
-            tok_timed(3, "C", 3.5, 4.0),   // kept (start=3.5 > 2.9) but overlaps committed
-            tok_timed(4, "D", 4.0, 5.0),   // new content
+            tok_timed(1, "A", 0.0, 1.0), // trimmed (start=0.0 <= 2.9)
+            tok_timed(2, "B", 1.0, 3.5), // trimmed (start=1.0 <= 2.9)
+            tok_timed(3, "C", 3.5, 4.0), // kept (start=3.5 > 2.9) but overlaps committed
+            tok_timed(4, "D", 4.0, 5.0), // new content
         ]);
         // After time-trim: [C, D]
         // After n-gram safety: committed ends [A,B,C], new starts [C,D]
         // i=1: committed[-1:]=[C] vs new[:1]=[C] → match! strip 1 (break)
         // Result: [D]
-        assert_eq!(buf.new.len(), 1, "expected [D] after n-gram dedup: {:?}", buf.new);
+        assert_eq!(
+            buf.new.len(),
+            1,
+            "expected [D] after n-gram dedup: {:?}",
+            buf.new
+        );
         assert_eq!(buf.new[0].token_id, 4);
         assert_eq!(buf.new[0].text, "D");
     }
@@ -871,7 +889,12 @@ mod tests {
         buf.insert(vec![tok(101, "A"), tok(102, "B"), tok(103, "D")]);
         let committed = buf.flush();
         // A and B should match by text even though token_ids differ
-        assert_eq!(committed.len(), 2, "expected A,B committed: {:?}", committed);
+        assert_eq!(
+            committed.len(),
+            2,
+            "expected A,B committed: {:?}",
+            committed
+        );
         assert_eq!(committed[0].text, "A");
         assert_eq!(committed[1].text, "B");
         // buffer = [D]
@@ -901,14 +924,19 @@ mod tests {
 
         // Decoder re-produces B, C with DIFFERENT token_ids but same text
         buf.insert(vec![
-            tok_timed(1, "A", 0.0, 1.0),     // trimmed (end <= 3.0)
-            tok_timed(202, "B", 1.0, 3.5),   // different id, same text
-            tok_timed(303, "C", 3.5, 4.0),   // different id, same text
-            tok_timed(4, "D", 4.0, 5.0),     // new content
+            tok_timed(1, "A", 0.0, 1.0),   // trimmed (end <= 3.0)
+            tok_timed(202, "B", 1.0, 3.5), // different id, same text
+            tok_timed(303, "C", 3.5, 4.0), // different id, same text
+            tok_timed(4, "D", 4.0, 5.0),   // new content
         ]);
         // After time-trim: [B(id=202), C(id=303), D(id=4)]
         // n-gram dedup compares TEXT: committed tail [B,C] == new head [B,C] → strip 2
-        assert_eq!(buf.new.len(), 1, "expected [D] after text-based n-gram dedup: {:?}", buf.new);
+        assert_eq!(
+            buf.new.len(),
+            1,
+            "expected [D] after text-based n-gram dedup: {:?}",
+            buf.new
+        );
         assert_eq!(buf.new[0].text, "D");
     }
 
@@ -934,10 +962,7 @@ mod tests {
         assert_eq!(committed.len(), 3);
 
         // Also put something in new
-        buf.new = vec![
-            tok_timed(6, "F", 2.5, 3.5),
-            tok_timed(7, "G", 4.5, 5.5),
-        ];
+        buf.new = vec![tok_timed(6, "F", 2.5, 3.5), tok_timed(7, "G", 4.5, 5.5)];
 
         // trim_tentative_before(3.5): remove tokens with end <= 3.5
         buf.trim_tentative_before(3.5);
@@ -1095,7 +1120,12 @@ mod tests {
         ]);
         let committed = buf.flush_with_confidence(Some(0.95));
         // LCP: A matches → committed. B matches → committed. C has no buffer → break.
-        assert_eq!(committed.len(), 2, "expected [A, B] via LCP only: {:?}", committed);
+        assert_eq!(
+            committed.len(),
+            2,
+            "expected [A, B] via LCP only: {:?}",
+            committed
+        );
         assert_eq!(committed[0].text, "A");
         assert_eq!(committed[1].text, "B");
         assert_eq!(buf.get_tentative().len(), 1);

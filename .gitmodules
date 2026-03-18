@@ -1,6 +1,6 @@
 [submodule "modules/candle-wrapper"]
 	path = modules/candle-wrapper
-	url = https://gitea.sutr.app/rust/candle-wrapper.git
+	url = https://github.com/sutr-app/candle-wrapper.git
 [submodule "modules/jobworkerp-client"]
 	path = modules/jobworkerp-client
 	url = https://github.com/jobworkerp-rs/jobworkerp-client-rs.git

@@ -1,11 +1,11 @@
 // AlignAtt streaming policy: attention-guided stop detection.
 // Based on Simul-Whisper paper's alignment head analysis.
 
-use anyhow::Result;
-use candle_core::{IndexOp, Tensor};
 use super::dtw::{dtw, dtw_path_to_timestamps};
 use super::hypothesis_buffer::{HypothesisBuffer, StreamingToken};
 use super::StreamingPolicy;
+use anyhow::Result;
+use candle_core::{IndexOp, Tensor};
 
 /// AlignAtt policy parameters.
 pub struct AlignAttPolicy {
@@ -82,9 +82,7 @@ impl AlignAttPolicy {
                 }
 
                 // Extract this head's attention: (seq_len, source_len)
-                let head_attn = weights_data
-                    .i((0, ah, .., ..))?
-                    .to_vec2::<f32>()?;
+                let head_attn = weights_data.i((0, ah, .., ..))?.to_vec2::<f32>()?;
 
                 // For each token position, compute the argmax frame
                 let mut positions = Vec::with_capacity(seq_len);
@@ -272,7 +270,9 @@ impl StreamingPolicy for AlignAttPolicy {
                     if last > frame + self.rewind_threshold {
                         tracing::debug!(
                             "AlignAtt rewind: last={}, current={}, threshold={}",
-                            last, frame, self.rewind_threshold,
+                            last,
+                            frame,
+                            self.rewind_threshold,
                         );
                         self.last_was_rewind = true;
                         // Reset so next call starts fresh
@@ -287,7 +287,10 @@ impl StreamingPolicy for AlignAttPolicy {
                 if should_stop {
                     tracing::debug!(
                         "AlignAtt stop: frame={}, content_frames={}, remaining={}, threshold={}",
-                        frame, buffer_content_frames, remaining, self.stop_threshold_frames,
+                        frame,
+                        buffer_content_frames,
+                        remaining,
+                        self.stop_threshold_frames,
                     );
                 }
                 Ok(should_stop)
@@ -296,9 +299,14 @@ impl StreamingPolicy for AlignAttPolicy {
         }
     }
 
-    fn commit_tokens(&mut self, hypothesis_buffer: &mut HypothesisBuffer) -> Result<Vec<StreamingToken>> {
+    fn commit_tokens(
+        &mut self,
+        hypothesis_buffer: &mut HypothesisBuffer,
+    ) -> Result<Vec<StreamingToken>> {
         if self.last_was_rewind {
-            tracing::debug!("AlignAtt rewind: discarding decode result, preserving buffer for next round");
+            tracing::debug!(
+                "AlignAtt rewind: discarding decode result, preserving buffer for next round"
+            );
             hypothesis_buffer.discard_new();
             return Ok(Vec::new());
         }
@@ -394,9 +402,7 @@ mod tests {
     #[test]
     fn test_align_att_policy_no_weights() {
         let mut policy = AlignAttPolicy::new(vec![(3, 1), (3, 5)], 12, 7, None);
-        let result = policy
-            .should_stop(&[], &[1, 2, 3], 100)
-            .unwrap();
+        let result = policy.should_stop(&[], &[1, 2, 3], 100).unwrap();
         assert!(!result);
     }
 

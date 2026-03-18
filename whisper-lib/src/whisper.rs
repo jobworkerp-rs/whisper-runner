@@ -35,10 +35,6 @@ pub mod token_utils;
 
 // Audio parameters.
 pub const CHUNK_LENGTH: usize = candle_transformers::models::whisper::CHUNK_LENGTH; // seconds
-// const SAMPLE_RATE: usize = candle_transformers::models::whisper::SAMPLE_RATE;
-// const HOP_LENGTH: usize = candle_transformers::models::whisper::HOP_LENGTH;
-// const N_SAMPLES: usize = candle_transformers::models::whisper::N_SAMPLES;
-// const N_FRAMES: usize = candle_transformers::models::whisper::N_FRAMES;
 
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize, Deserialize, PartialEq)]
 pub enum Task {

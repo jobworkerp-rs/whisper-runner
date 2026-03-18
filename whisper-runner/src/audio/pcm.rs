@@ -59,12 +59,18 @@ pub fn validate_and_normalize_pcm_args(
 
     // Validate sample rate
     if sample_rate == 0 || sample_rate > 192000 {
-        bail!("Invalid sample rate: {}. Must be between 1 and 192000 Hz", sample_rate);
+        bail!(
+            "Invalid sample rate: {}. Must be between 1 and 192000 Hz",
+            sample_rate
+        );
     }
 
     // Validate channels
     if channels == 0 || channels > 8 {
-        bail!("Invalid channel count: {}. Must be between 1 and 8", channels);
+        bail!(
+            "Invalid channel count: {}. Must be between 1 and 8",
+            channels
+        );
     }
 
     // Validate bits per sample
@@ -195,7 +201,8 @@ mod tests {
 
     #[test]
     fn test_validate_custom_params() {
-        let params = validate_and_normalize_pcm_args(Some(48000), Some(2), Some(16), 19200).unwrap();
+        let params =
+            validate_and_normalize_pcm_args(Some(48000), Some(2), Some(16), 19200).unwrap();
         assert_eq!(params.sample_rate, 48000);
         assert_eq!(params.channels, 2);
         assert_eq!(params.bits_per_sample, 16);

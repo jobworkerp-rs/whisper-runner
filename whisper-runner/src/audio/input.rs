@@ -301,9 +301,7 @@ impl AudioNormalizedDecoder {
                     // for chained OGG physical streams.
                     return Err(Error::ResetRequired); // unimplemented
                 }
-                Err(Error::IoError(e))
-                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-                {
+                Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                     // Symphonia signals end-of-stream via UnexpectedEof IoError
                     tracing::trace!("End of audio stream reached");
                     return Ok(None);

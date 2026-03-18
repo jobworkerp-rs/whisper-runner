@@ -56,7 +56,6 @@ pub struct AudioTensorProcessor {
     pub chunk_length: usize,
 }
 impl AudioTensorProcessor {
-
     pub fn new_by_data(
         device: Arc<Device>,
         data: Box<dyn MediaSource>,
