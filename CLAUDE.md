@@ -9,6 +9,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## ビルドコマンド
 
 ```bash
+# CPU-only ビルド
+cargo build
+
 # 開発ビルド (Linux/CUDA)
 cargo build --features cuda,cudnn,flash-attn
 
@@ -31,6 +34,9 @@ cargo build --features metal
 ## テスト
 
 ```bash
+# CPU-only テスト実行
+cargo test --release -- --test-threads=1
+
 # 全テスト実行 (CUDA)
 cargo test --release --features cuda,cudnn,flash-attn -- --test-threads=1
 

@@ -60,16 +60,22 @@ url = { workspace = true }
 # deprecated
 #wav = { workspace = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { workspace = true, features = ["metal"] }
-candle-datasets = { workspace = true }
-candle-nn = { workspace = true, features = ["metal"] }
-candle-transformers = { workspace = true, features = [
-    "metal",
-] } # "accelerate" for mac cpu?
+[dependencies.candle-core]
+workspace = true
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-candle-core = { workspace = true, features = ["cuda", "cudnn"] }
-candle-datasets = { workspace = true }
-candle-nn = { workspace = true, features = ["cuda"] }
-candle-transformers = { workspace = true, features = ["cuda", "flash-attn"] }
+[dependencies.candle-datasets]
+workspace = true
+
+[dependencies.candle-nn]
+workspace = true
+
+[dependencies.candle-transformers]
+workspace = true
+
+[features]
+default = []
+cuda = ["whisper-lib/cuda", "candle-wrapper/cuda", "candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+cudnn = ["whisper-lib/cudnn", "candle-wrapper/cudnn", "candle-core/cudnn"]
+flash-attn = ["cuda", "whisper-lib/flash-attn", "candle-wrapper/flash-attn", "candle-transformers/flash-attn"]
+metal = ["whisper-lib/metal", "candle-wrapper/metal", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
+accelerate = ["whisper-lib/accelerate", "candle-wrapper/accelerate", "candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]

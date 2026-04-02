@@ -41,6 +41,10 @@ jobs:
         submodules: recursive
         token: ${{ secrets.GITHUB_TOKEN }}
 
+    - name: Install protoc
+      if: vars.BUILD_CONTAINER == ''
+      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
     - name: Cache cargo registry
       uses: actions/cache@v4
       with:
