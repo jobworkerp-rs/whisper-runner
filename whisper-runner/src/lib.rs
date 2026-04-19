@@ -1157,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn test_run_with_pcm_default_params() {
+    fn test_run_with_pcm_partial_params() {
         let mut plugin = create_test_plugin();
 
         // Load WAV file and extract PCM data
@@ -1165,7 +1165,7 @@ mod tests {
         let wav_data = std::fs::read(&sample_path).expect("Failed to read WAV file");
         let pcm_data = &wav_data[44..];
 
-        // LJ025-0076.wav is 22050Hz — must specify explicitly since raw PCM has no header
+        // Only sample_rate is specified; channels and bits_per_sample use defaults
         let args = WhisperPcmArg {
             pcm: pcm_data.to_vec(),
             sample_rate: Some(22050),
@@ -1180,7 +1180,7 @@ mod tests {
         let (result, _) = plugin.run(buf, HashMap::new(), Some(METHOD_RUN_WITH_PCM));
         assert!(
             result.is_ok(),
-            "run_with_pcm with defaults failed: {:?}",
+            "run_with_pcm with partial params failed: {:?}",
             result.err()
         );
     }

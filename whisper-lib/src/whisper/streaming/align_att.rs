@@ -85,12 +85,14 @@ impl AlignAttPolicy {
                 let head_attn = weights_data.i((0, ah, .., ..))?.to_vec2::<f32>()?;
 
                 // For each token position, compute the argmax frame
-                debug_assert!(
-                    head_attn.len() >= seq_len,
-                    "attention rows ({}) < seq_len ({})",
-                    head_attn.len(),
-                    seq_len
-                );
+                if head_attn.len() < seq_len {
+                    tracing::warn!(
+                        "attention rows ({}) < seq_len ({}), skipping head",
+                        head_attn.len(),
+                        seq_len
+                    );
+                    continue;
+                }
                 let mut positions = Vec::with_capacity(seq_len);
                 for row in &head_attn[..seq_len] {
                     // Z-score normalize
