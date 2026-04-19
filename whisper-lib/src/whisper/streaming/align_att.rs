@@ -1,9 +1,9 @@
 // AlignAtt streaming policy: attention-guided stop detection.
 // Based on Simul-Whisper paper's alignment head analysis.
 
+use super::StreamingPolicy;
 use super::dtw::{dtw, dtw_path_to_timestamps};
 use super::hypothesis_buffer::{HypothesisBuffer, StreamingToken};
-use super::StreamingPolicy;
 use anyhow::Result;
 use candle_core::{IndexOp, Tensor};
 

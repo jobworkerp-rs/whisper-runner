@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use candle_core::{Device, IndexOp, Tensor};
 use candle_nn::ops::softmax;
 use candle_transformers::models::whisper::{HOP_LENGTH, SAMPLE_RATE};
@@ -19,9 +19,9 @@ use super::audio_buffer::StreamingAudioBuffer;
 use super::hypothesis_buffer::{HypothesisBuffer, StreamingToken};
 use super::local_agreement::LocalAgreementPolicy;
 use super::{StreamingOutput, StreamingPolicy, StreamingSegment, WhisperModelForStreaming};
+use crate::whisper::Task;
 use crate::whisper::multilingual::detect_language_with_model;
 use crate::whisper::token_utils::{build_suppress_tokens, resolve_special_tokens};
-use crate::whisper::Task;
 
 /// Result of `decode_streaming`: (tokens, probs, prefix_len, attn_weights).
 type DecodeStreamingResult = (Vec<u32>, Vec<f32>, usize, Vec<(usize, Tensor)>);
@@ -357,8 +357,11 @@ impl StreamingProcessor {
         if let Some(ref ts) = dtw_timestamps {
             tracing::debug!(
                 "DTW timestamps: n_tokens={}, time_offset={:.2}, content_frames={}, first={:?}, last={:?}",
-                ts.len(), time_offset, content_frames,
-                ts.first(), ts.last(),
+                ts.len(),
+                time_offset,
+                content_frames,
+                ts.first(),
+                ts.last(),
             );
         } else {
             tracing::debug!("DTW timestamps unavailable, using fallback");
@@ -609,7 +612,10 @@ impl StreamingProcessor {
 
         tracing::debug!(
             "decode_streaming: content_frames={}, content_sec={:.2}, max_tokens_for_content={}, alignment_layers={:?}",
-            content_frames, content_sec, max_tokens_for_content, self.alignment_layer_indices,
+            content_frames,
+            content_sec,
+            max_tokens_for_content,
+            self.alignment_layer_indices,
         );
 
         let mut last_attn_weights: Vec<(usize, Tensor)> = Vec::new();
@@ -673,14 +679,15 @@ impl StreamingProcessor {
 
             // AlignAtt stop: check before pushing token (spec 5.6 Step 7e)
             if !last_attn_weights.is_empty()
-                && policy.should_stop(&last_attn_weights, &tokens, content_frames)? {
-                    tracing::debug!(
-                        "AlignAtt should_stop=true at step {}, content_frames={}",
-                        step,
-                        content_frames,
-                    );
-                    break;
-                }
+                && policy.should_stop(&last_attn_weights, &tokens, content_frames)?
+            {
+                tracing::debug!(
+                    "AlignAtt should_stop=true at step {}, content_frames={}",
+                    step,
+                    content_frames,
+                );
+                break;
+            }
 
             // Skip softmax when confidence is not used (threshold <= 0.0)
             let prob = if self.config.confidence_threshold > 0.0 {
@@ -697,19 +704,20 @@ impl StreamingProcessor {
             // Repetition detection: check if the last N tokens form a repeating pattern
             let decoded_tokens = &tokens[prefix_len..];
             if decoded_tokens.len() >= 6
-                && let Some(repeat_len) = detect_repetition(decoded_tokens, 3) {
-                    // Truncate to keep only the first occurrence of the repeated pattern
-                    let keep = prefix_len + (decoded_tokens.len() - repeat_len * 2);
-                    tracing::debug!(
-                        "Repetition detected at step {}: pattern_len={}, truncating to {} tokens",
-                        step,
-                        repeat_len,
-                        keep,
-                    );
-                    tokens.truncate(keep);
-                    probs.truncate(keep);
-                    break;
-                }
+                && let Some(repeat_len) = detect_repetition(decoded_tokens, 3)
+            {
+                // Truncate to keep only the first occurrence of the repeated pattern
+                let keep = prefix_len + (decoded_tokens.len() - repeat_len * 2);
+                tracing::debug!(
+                    "Repetition detected at step {}: pattern_len={}, truncating to {} tokens",
+                    step,
+                    repeat_len,
+                    keep,
+                );
+                tokens.truncate(keep);
+                probs.truncate(keep);
+                break;
+            }
 
             if tokens.len() > model.config().max_target_positions {
                 break;
@@ -1038,7 +1046,8 @@ fn strip_committed_overlap_impl(
                 if match_len >= 2 && match_len >= remaining_committed {
                     tracing::debug!(
                         "strip_committed_overlap: removing {} tokens via anchor search at committed[{}]",
-                        match_len, start,
+                        match_len,
+                        start,
                     );
                     return new_committed[match_len..].to_vec();
                 }

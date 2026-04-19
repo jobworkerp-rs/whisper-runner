@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use candle_core::{Device, Tensor};
 use candle_transformers::models::whisper::{HOP_LENGTH, N_FFT, SAMPLE_RATE};
 use rubato::{
