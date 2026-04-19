@@ -86,8 +86,7 @@ impl AlignAttPolicy {
 
                 // For each token position, compute the argmax frame
                 let mut positions = Vec::with_capacity(seq_len);
-                for t in 0..seq_len {
-                    let row = &head_attn[t];
+                for row in head_attn.iter().take(seq_len) {
                     // Z-score normalize
                     let mean: f32 = row.iter().sum::<f32>() / row.len() as f32;
                     let var: f32 =
@@ -200,7 +199,7 @@ impl AlignAttPolicy {
 
         // Step 3: Average across heads → (n_tokens, n_frames)
         let n_tokens = head_matrices[0].len();
-        let n_frames = head_matrices[0].get(0).map(|r| r.len()).unwrap_or(0);
+        let n_frames = head_matrices[0].first().map(|r| r.len()).unwrap_or(0);
         if n_tokens == 0 || n_frames == 0 {
             return Ok(None);
         }

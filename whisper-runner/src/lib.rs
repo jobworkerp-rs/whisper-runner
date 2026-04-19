@@ -193,7 +193,7 @@ impl WhisperRunnerPlugin {
         let fname = response
             .url()
             .path_segments()
-            .and_then(|segments| segments.last())
+            .and_then(|mut segments| segments.next_back())
             .and_then(|name| if name.is_empty() { None } else { Some(name) })
             .unwrap_or("tmp.bin");
         let fname = tmp_dir.path().join(fname);
@@ -317,7 +317,7 @@ impl MultiMethodPluginRunner for WhisperRunnerPlugin {
         self.model_name = which_model_name(&which).to_string();
 
         let model_loader = WhisperLoaderImpl::new(operation.use_cpu, operation.quantized, which);
-        self.streaming_config = operation.streaming.clone();
+        self.streaming_config = operation.streaming;
         self.task = task;
         self.model = Some(Arc::new(RwLock::new(WhisperRunModel::new_from(
             &model_loader,
@@ -1043,7 +1043,7 @@ mod tests {
     fn test_run_with_url_local_file() {
         let mut plugin = create_test_plugin();
 
-        let sample_path = test_samples_dir().join("harvard.wav");
+        let sample_path = test_samples_dir().join("LJ025-0076.wav");
         let args = WhisperArg {
             url: sample_path.to_string_lossy().to_string(),
             lang: 0, // AUTO
@@ -1059,7 +1059,7 @@ mod tests {
         let output = WhisperResult::decode(result.unwrap().as_slice()).unwrap();
         assert!(!output.segments.is_empty(), "No segments returned");
 
-        // Verify transcription contains expected content (Harvard sentences)
+        // Verify transcription contains expected content (LJSpeech)
         let full_text: String = output.segments.iter().map(|s| s.text.clone()).collect();
         assert!(!full_text.is_empty(), "Transcription is empty");
         tracing::info!("Transcribed text: {}", full_text);
@@ -1070,16 +1070,16 @@ mod tests {
         let mut plugin = create_test_plugin();
 
         // Load WAV file and extract PCM data
-        let sample_path = test_samples_dir().join("harvard.wav");
+        let sample_path = test_samples_dir().join("LJ025-0076.wav");
         let wav_data = std::fs::read(&sample_path).expect("Failed to read WAV file");
 
         // Skip WAV header (44 bytes for standard WAV)
         let pcm_data = &wav_data[44..];
 
-        // Harvard.wav is 16kHz, 16-bit, mono
+        // LJ025-0076.wav is 22050Hz, 16-bit, mono
         let args = WhisperPcmArg {
             pcm: pcm_data.to_vec(),
-            sample_rate: Some(16000),
+            sample_rate: Some(22050),
             channels: Some(1),
             bits_per_sample: Some(16),
             lang: 0, // AUTO
@@ -1161,11 +1161,11 @@ mod tests {
         let mut plugin = create_test_plugin();
 
         // Load WAV file and extract PCM data
-        let sample_path = test_samples_dir().join("harvard.wav");
+        let sample_path = test_samples_dir().join("LJ025-0076.wav");
         let wav_data = std::fs::read(&sample_path).expect("Failed to read WAV file");
         let pcm_data = &wav_data[44..];
 
-        // Use default parameters (should be 16kHz, mono, 16-bit)
+        // Use default parameters (should be 22050Hz, mono, 16-bit)
         let args = WhisperPcmArg {
             pcm: pcm_data.to_vec(),
             sample_rate: None,     // Default 16000

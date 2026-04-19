@@ -573,6 +573,7 @@ impl StreamingProcessor {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     /// Internal: greedy decode with AlignAtt stop condition and repetition detection.
     /// Returns (tokens, probs, prefix_len, final_attn_weights) where prefix_len is the number of
     /// non-content prefix tokens (sot, context, lang, task, notimestamps).
@@ -669,8 +670,8 @@ impl StreamingProcessor {
             }
 
             // AlignAtt stop: check before pushing token (spec 5.6 Step 7e)
-            if !last_attn_weights.is_empty() {
-                if policy.should_stop(&last_attn_weights, &tokens, content_frames)? {
+            if !last_attn_weights.is_empty()
+                && policy.should_stop(&last_attn_weights, &tokens, content_frames)? {
                     tracing::debug!(
                         "AlignAtt should_stop=true at step {}, content_frames={}",
                         step,
@@ -678,7 +679,6 @@ impl StreamingProcessor {
                     );
                     break;
                 }
-            }
 
             // Skip softmax when confidence is not used (threshold <= 0.0)
             let prob = if self.config.confidence_threshold > 0.0 {
@@ -694,8 +694,8 @@ impl StreamingProcessor {
 
             // Repetition detection: check if the last N tokens form a repeating pattern
             let decoded_tokens = &tokens[prefix_len..];
-            if decoded_tokens.len() >= 6 {
-                if let Some(repeat_len) = detect_repetition(decoded_tokens, 3) {
+            if decoded_tokens.len() >= 6
+                && let Some(repeat_len) = detect_repetition(decoded_tokens, 3) {
                     // Truncate to keep only the first occurrence of the repeated pattern
                     let keep = prefix_len + (decoded_tokens.len() - repeat_len * 2);
                     tracing::debug!(
@@ -708,7 +708,6 @@ impl StreamingProcessor {
                     probs.truncate(keep);
                     break;
                 }
-            }
 
             if tokens.len() > model.config().max_target_positions {
                 break;
@@ -769,7 +768,7 @@ impl StreamingProcessor {
             if text
                 .chars()
                 .last()
-                .map_or(false, |c| sentence_ends.contains(&c))
+                .is_some_and(|c| sentence_ends.contains(&c))
             {
                 sentences.push(token.end);
             }
@@ -1000,7 +999,7 @@ fn strip_committed_overlap_impl(
 
     // Anchor search: detect overlap when new_committed re-produces tokens
     // from the middle of committed (happens after buffer trim).
-    let anchor_len = nn.min(3).max(1);
+    let anchor_len = nn.clamp(1, 3);
     let anchor_texts: Vec<String> = new_committed[..anchor_len]
         .iter()
         .map(|t| t.text.replace('\u{FFFD}', ""))

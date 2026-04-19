@@ -397,8 +397,7 @@ impl AudioNormalizedDecoder {
             sample_format: hound::SampleFormat::Float,
         };
         let mut writer = hound::WavWriter::create(out_filename, spec).map_err(|e| {
-            symphonia::core::errors::Error::IoError(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            symphonia::core::errors::Error::IoError(std::io::Error::other(
                 format!("wav write error: {:?}", e),
             ))
         })?;
@@ -407,8 +406,7 @@ impl AudioNormalizedDecoder {
         for &sample in buf {
             writer.write_sample(sample).map_err(|e| {
                 tracing::error!("wav write error: {:?}", e);
-                symphonia::core::errors::Error::IoError(std::io::Error::new(
-                    std::io::ErrorKind::Other,
+                symphonia::core::errors::Error::IoError(std::io::Error::other(
                     format!("wav write error: {:?}", e),
                 ))
             })?;

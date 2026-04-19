@@ -100,16 +100,14 @@ impl Segment {
         // divide self and next segment and  merge if necessary, self.divided.last() and next.divided.first()
         let mut segments = self.divide_by_ts_str();
         let mut next_segments = next.divide_by_ts_str();
-        if let Some(last) = segments.last_mut() {
-            if let Some(next_first) = next_segments.first_mut() {
-                if (next_first.start - last.end()).abs() < Self::MERGE_NEXT_SECONDS {
+        if let Some(last) = segments.last_mut()
+            && let Some(next_first) = next_segments.first_mut()
+                && (next_first.start - last.end()).abs() < Self::MERGE_NEXT_SECONDS {
                     // TODO 2-pass decoding for better transcription? (divided phrase wav is not good for decoding)
                     last.dr.text = format!("{} {}", last.dr.text, next_first.dr.text);
                     last.duration += next_first.duration;
                     next_segments.remove(0);
                 }
-            }
-        }
         segments.append(&mut next_segments);
         segments
     }

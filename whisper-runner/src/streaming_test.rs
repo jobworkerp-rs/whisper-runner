@@ -360,13 +360,13 @@ async fn ensure_worker(
             // Reuse if runner_settings and channel match
             let config_matches = wdata.runner_settings == runner_settings
                 && wdata.channel == channel
-                && wdata.runner_id == Some(runner_id.clone());
+                && wdata.runner_id == Some(runner_id);
             if config_matches {
                 eprintln!(
                     "Reusing existing worker '{}' (id={})",
                     STREAMING_TEST_WORKER_NAME, wid.value
                 );
-                return Ok(wid.clone());
+                return Ok(*wid);
             }
             eprintln!(
                 "Config changed, deleting worker '{}' (id={})",
@@ -375,7 +375,7 @@ async fn ensure_worker(
             client
                 .worker_client()
                 .await
-                .delete(to_request(&metadata, wid.clone())?)
+                .delete(to_request(&metadata, *wid)?)
                 .await
                 .map_err(|e| anyhow!("delete worker failed: {}", e))?;
         }

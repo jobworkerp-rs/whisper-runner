@@ -230,7 +230,7 @@ impl StreamingAudioBuffer {
     /// length=1, pad = 100*1/2 = 50; n_len rounded up to multiple of 50 then +50.
     fn padded_n_len(content_frames: usize) -> usize {
         let pad = 50; // 100 * length / 2, where length=1
-        let n_len = if content_frames % pad != 0 {
+        let n_len = if !content_frames.is_multiple_of(pad) {
             (content_frames / pad + 1) * pad
         } else {
             content_frames
@@ -294,7 +294,7 @@ impl StreamingAudioBuffer {
             self.mel_cache = vec![0.0f32; new_cache_size];
             compute_mel_frames_range(
                 &self.hann_window,
-                &samples,
+                samples,
                 &self.mel_filters,
                 N_FFT,
                 HOP_LENGTH,
@@ -308,7 +308,7 @@ impl StreamingAudioBuffer {
             // Same n_len: compute only new/boundary frames in-place
             compute_mel_frames_range(
                 &self.hann_window,
-                &samples,
+                samples,
                 &self.mel_filters,
                 N_FFT,
                 HOP_LENGTH,
