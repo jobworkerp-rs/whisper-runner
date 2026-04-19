@@ -126,7 +126,7 @@ fn vtt_filename_from_url_or_file_path(path: &String) -> String {
     let name = if path.starts_with("http") {
         Url::parse(path).context("url parse").and_then(|u| {
             u.path_segments()
-                .and_then(|s| s.last().map(|s| s.to_owned()))
+                .and_then(|mut s| s.next_back().map(|s| s.to_owned()))
                 .ok_or(anyhow!("cannot get path"))
         })
     } else {

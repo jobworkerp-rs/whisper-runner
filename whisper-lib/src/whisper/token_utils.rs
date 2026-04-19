@@ -1,6 +1,6 @@
 // Shared token utilities for both batch Decoder and StreamingProcessor
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use candle_core::{Device, Tensor};
 use candle_transformers::models::whisper::{
     Config, EOT_TOKEN, NO_SPEECH_TOKENS, NO_TIMESTAMPS_TOKEN, SOT_TOKEN, TRANSCRIBE_TOKEN,

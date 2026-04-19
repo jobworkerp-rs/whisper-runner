@@ -1,5 +1,5 @@
 use anyhow::Result;
-use candle_core::{IndexOp, Tensor, D};
+use candle_core::{D, IndexOp, Tensor};
 use candle_transformers::models::whisper::SOT_TOKEN;
 use candle_wrapper::{models::token_id, whisper::WhisperWrapper};
 use tokenizers::Tokenizer;
@@ -125,9 +125,9 @@ fn select_language(tokenizer: &Tokenizer, logits: &Tensor) -> Result<u32> {
     }
     tracing::info!(
         "Language estimated: {}",
-        probs.first().map(|l| l.0 .1).unwrap_or("unknown")
+        probs.first().map(|l| l.0.1).unwrap_or("unknown")
     );
-    let language = token_id(tokenizer, &format!("<|{}|>", probs[0].0 .0))?;
+    let language = token_id(tokenizer, &format!("<|{}|>", probs[0].0.0))?;
     Ok(language)
 }
 

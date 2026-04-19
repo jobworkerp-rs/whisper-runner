@@ -1,9 +1,9 @@
 // AlignAtt streaming policy: attention-guided stop detection.
 // Based on Simul-Whisper paper's alignment head analysis.
 
+use super::StreamingPolicy;
 use super::dtw::{dtw, dtw_path_to_timestamps};
 use super::hypothesis_buffer::{HypothesisBuffer, StreamingToken};
-use super::StreamingPolicy;
 use anyhow::Result;
 use candle_core::{IndexOp, Tensor};
 
@@ -85,9 +85,16 @@ impl AlignAttPolicy {
                 let head_attn = weights_data.i((0, ah, .., ..))?.to_vec2::<f32>()?;
 
                 // For each token position, compute the argmax frame
+                if head_attn.len() < seq_len {
+                    tracing::warn!(
+                        "attention rows ({}) < seq_len ({}), skipping head",
+                        head_attn.len(),
+                        seq_len
+                    );
+                    continue;
+                }
                 let mut positions = Vec::with_capacity(seq_len);
-                for t in 0..seq_len {
-                    let row = &head_attn[t];
+                for row in &head_attn[..seq_len] {
                     // Z-score normalize
                     let mean: f32 = row.iter().sum::<f32>() / row.len() as f32;
                     let var: f32 =
@@ -200,7 +207,7 @@ impl AlignAttPolicy {
 
         // Step 3: Average across heads → (n_tokens, n_frames)
         let n_tokens = head_matrices[0].len();
-        let n_frames = head_matrices[0].get(0).map(|r| r.len()).unwrap_or(0);
+        let n_frames = head_matrices[0].first().map(|r| r.len()).unwrap_or(0);
         if n_tokens == 0 || n_frames == 0 {
             return Ok(None);
         }

@@ -1,13 +1,13 @@
 [workspace.package]
 version = "0.0.1"
-edition = "2021"
+edition = "2024"
 authors = ["sutr"]
 name = "whisper plugin"
 description = "`jobworkerp-rs` whisper runner plugin."
 license = "MIT"
 
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "modules/jobworkerp-client",
     "modules/candle-wrapper",

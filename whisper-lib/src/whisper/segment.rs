@@ -100,15 +100,14 @@ impl Segment {
         // divide self and next segment and  merge if necessary, self.divided.last() and next.divided.first()
         let mut segments = self.divide_by_ts_str();
         let mut next_segments = next.divide_by_ts_str();
-        if let Some(last) = segments.last_mut() {
-            if let Some(next_first) = next_segments.first_mut() {
-                if (next_first.start - last.end()).abs() < Self::MERGE_NEXT_SECONDS {
-                    // TODO 2-pass decoding for better transcription? (divided phrase wav is not good for decoding)
-                    last.dr.text = format!("{} {}", last.dr.text, next_first.dr.text);
-                    last.duration += next_first.duration;
-                    next_segments.remove(0);
-                }
-            }
+        if let Some(last) = segments.last_mut()
+            && let Some(next_first) = next_segments.first_mut()
+            && (next_first.start - last.end()).abs() < Self::MERGE_NEXT_SECONDS
+        {
+            // TODO 2-pass decoding for better transcription? (divided phrase wav is not good for decoding)
+            last.dr.text = format!("{} {}", last.dr.text, next_first.dr.text);
+            last.duration += next_first.duration;
+            next_segments.remove(0);
         }
         segments.append(&mut next_segments);
         segments
@@ -276,19 +275,21 @@ mod test {
                 },
             },
         ];
-        assert!(segment
-            .divide_and_merge(&next_segment)
-            .iter()
-            .zip(expected.iter())
-            .all(|(a, b)| {
-                let test = (a.start - b.start).abs() < 0.00000001 // avoid rounding error
+        assert!(
+            segment
+                .divide_and_merge(&next_segment)
+                .iter()
+                .zip(expected.iter())
+                .all(|(a, b)| {
+                    let test = (a.start - b.start).abs() < 0.00000001 // avoid rounding error
                     && (a.duration - b.duration).abs() < 0.00000001
                     && a.text() == b.text();
-                if !test {
-                    panic!("== segment: {:?}, expected: {:?}", a, b);
-                }
-                test
-            }));
+                    if !test {
+                        panic!("== segment: {:?}, expected: {:?}", a, b);
+                    }
+                    test
+                })
+        );
 
         // single ts only text segment
         let ts_text = r#""#;
@@ -316,19 +317,21 @@ mod test {
                 compression_ratio: 0.0,
             },
         }];
-        assert!(segment
-            .divide_and_merge(&next_segment)
-            .iter()
-            .zip(expected.iter())
-            .all(|(a, b)| {
-                let test = (a.start - b.start).abs() < 0.00000001
-                    && (a.duration - b.duration).abs() < 0.00000001
-                    && a.text() == b.text();
-                if !test {
-                    panic!("== segment: {:?}, expected: {:?}", a, b);
-                }
-                test
-            }));
+        assert!(
+            segment
+                .divide_and_merge(&next_segment)
+                .iter()
+                .zip(expected.iter())
+                .all(|(a, b)| {
+                    let test = (a.start - b.start).abs() < 0.00000001
+                        && (a.duration - b.duration).abs() < 0.00000001
+                        && a.text() == b.text();
+                    if !test {
+                        panic!("== segment: {:?}, expected: {:?}", a, b);
+                    }
+                    test
+                })
+        );
     }
     #[test]
     fn test_segment_divide_and_merge_merge() {

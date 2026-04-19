@@ -9,7 +9,7 @@
 // #[cfg(feature = "mkl")]
 // extern crate intel_mkl_src;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use candle_core::Device;
 use candle_nn::VarBuilder;
 use candle_transformers::models::whisper::{self as m};

@@ -4,8 +4,8 @@
 use anyhow::Result;
 use candle_core::Tensor;
 
-use super::hypothesis_buffer::{HypothesisBuffer, StreamingToken};
 use super::StreamingPolicy;
+use super::hypothesis_buffer::{HypothesisBuffer, StreamingToken};
 
 /// LocalAgreement policy: commits tokens based on LCP matching
 /// with optional confidence-based early commit for high-confidence tokens.
