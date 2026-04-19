@@ -23,6 +23,9 @@ use crate::whisper::multilingual::detect_language_with_model;
 use crate::whisper::token_utils::{build_suppress_tokens, resolve_special_tokens};
 use crate::whisper::Task;
 
+/// Result of `decode_streaming`: (tokens, probs, prefix_len, attn_weights).
+type DecodeStreamingResult = (Vec<u32>, Vec<f32>, usize, Vec<(usize, Tensor)>);
+
 /// Configuration for streaming processing.
 pub struct StreamingConfig {
     pub min_chunk_sec: f64,
@@ -573,7 +576,6 @@ impl StreamingProcessor {
         Ok(())
     }
 
-    #[allow(clippy::type_complexity)]
     /// Internal: greedy decode with AlignAtt stop condition and repetition detection.
     /// Returns (tokens, probs, prefix_len, final_attn_weights) where prefix_len is the number of
     /// non-content prefix tokens (sot, context, lang, task, notimestamps).
@@ -583,7 +585,7 @@ impl StreamingProcessor {
         audio_features: &Tensor,
         content_frames: usize,
         policy: &mut dyn StreamingPolicy,
-    ) -> Result<(Vec<u32>, Vec<f32>, usize, Vec<(usize, Tensor)>)> {
+    ) -> Result<DecodeStreamingResult> {
         let max_tokens = model.config().max_target_positions / 2;
         // Limit decoded tokens proportional to audio content
         // ~6.25 tokens per second of audio is a generous upper bound for Whisper

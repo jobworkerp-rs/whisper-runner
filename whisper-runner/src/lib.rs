@@ -1165,12 +1165,12 @@ mod tests {
         let wav_data = std::fs::read(&sample_path).expect("Failed to read WAV file");
         let pcm_data = &wav_data[44..];
 
-        // Use default parameters (should be 22050Hz, mono, 16-bit)
+        // LJ025-0076.wav is 22050Hz — must specify explicitly since raw PCM has no header
         let args = WhisperPcmArg {
             pcm: pcm_data.to_vec(),
-            sample_rate: None,     // Default 16000
-            channels: None,        // Default 1
-            bits_per_sample: None, // Default 16
+            sample_rate: Some(22050),
+            channels: None,        // Default 1 (matches actual)
+            bits_per_sample: None, // Default 16 (matches actual)
             lang: 0,
             seed: Some(42),
         };
