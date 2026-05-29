@@ -23,7 +23,7 @@ jobs:
         if: vars.BUILD_CONTAINER != ''
         run: |
           apt-get update
-          apt-get install -y curl git-lfs
+          apt-get install -y curl git-lfs jq
           curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
           apt-get install -y nodejs
 
@@ -100,13 +100,16 @@ jobs:
           fi
 
           mkdir -p artifacts
-          for f in target/release/libwhisper_runner.so; do
+          LIBS=$(cargo metadata --no-deps --format-version=1 \
+            | jq -r '.packages[].targets[] | select(.kind[] == "cdylib" or .kind[] == "dylib") | .name' \
+            | sed 's/-/_/g')
+          for name in $LIBS; do
+            f="target/release/lib${name}.so"
             if [ ! -f "$f" ]; then
-              echo "ERROR: $f not found"
+              echo "ERROR: expected $f not found"
               exit 1
             fi
-            base=$(basename "$f" .so)
-            dest="artifacts/${base}${SUFFIX}-${PLATFORM}.so.xz"
+            dest="artifacts/${name}${SUFFIX}-${PLATFORM}.so.xz"
             xz -c -9 "$f" > "$dest"
             echo "Compressed: $f -> $dest ($(stat -c%s "$dest" 2>/dev/null || stat -f%z "$dest") bytes)"
           done
