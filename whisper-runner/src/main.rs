@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use serde::Deserialize;
 use url::Url;
-use whisper_lib::whisper::{model::WhisperLoaderImpl, Task};
+use whisper_lib::whisper::{Task, model::WhisperLoaderImpl};
 use whisper_protobuf::protobuf::whisper::whisper_result::WhisperSegment;
 use whisper_runner::{
-    runner::{WhisperParams, WhisperRunModel},
     WhisperSegmentWriter,
+    runner::{WhisperParams, WhisperRunModel},
 };
 
 #[derive(Parser, Debug, Deserialize, Clone)]
@@ -65,7 +65,7 @@ fn main() -> Result<()> {
         let mut buf = Vec::with_capacity(req.encoded_len());
         req.encode(&mut buf).unwrap();
 
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         println!("request base64: {}", STANDARD.encode(&buf));
     } else {
         let segs = decode_file(

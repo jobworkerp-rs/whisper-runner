@@ -108,6 +108,17 @@ impl StreamingResampler {
             .zip(additional.iter())
             .for_each(|(b, a)| b.extend_from_slice(&a[..nbr_frames]));
     }
+
+    /// Clear the SincFixedIn's internal sinc-filter ring buffer so a
+    /// post-reset chunk doesn't pick up convolution history from the
+    /// audio that was just discarded. Used by `StreamingAudioBuffer::reset`
+    /// (Fix-A8) — without this, the first ~hundreds of ms after a
+    /// backlog drop on non-16kHz streams contain phantom samples
+    /// blended from pre-drop and post-drop audio.
+    pub fn reset_state(&mut self) {
+        use rubato::Resampler;
+        self.resampler.reset();
+    }
 }
 
 // SAFETY: StreamingResampler is only accessed through &mut self in
@@ -380,6 +391,16 @@ impl StreamingAudioBuffer {
         self.buffer_time_offset
     }
 
+    /// Advance the absolute time offset without touching PCM.
+    /// Intended to be called right after `reset()` (empty buffer) when the
+    /// caller discarded `dropped_sec` of audio it never appended, so the
+    /// resumed buffer's timestamps stay aligned with wall-clock time.
+    pub fn advance_time_offset(&mut self, dropped_sec: f64) {
+        if dropped_sec > 0.0 {
+            self.buffer_time_offset += dropped_sec;
+        }
+    }
+
     /// Trim samples before the given absolute time (seconds).
     /// Adjusts buffer_time_offset and invalidates mel cache.
     pub fn trim_before(&mut self, absolute_time: f64) {
@@ -406,12 +427,19 @@ impl StreamingAudioBuffer {
     }
 
     /// Reset buffer state for a new streaming session.
+    ///
+    /// Also clears the internal resampler's sinc-filter history so a
+    /// post-reset chunk on non-16kHz streams doesn't bleed convolution
+    /// state from the audio that was just discarded (Fix-A8).
     pub fn reset(&mut self) {
         self.pcm_buffer.clear();
         self.buffer_time_offset = 0.0;
         self.mel_cache.clear();
         self.mel_cache_frames = 0;
         self.mel_cache_pcm_len = 0;
+        if let Some(ref mut r) = self.resampler {
+            r.reset_state();
+        }
     }
 }
 
@@ -465,6 +493,31 @@ mod tests {
         buf.reset();
         assert_eq!(buf.sample_count(), 0);
         assert_eq!(buf.buffer_time_offset(), 0.0);
+    }
+
+    /// `advance_time_offset` is the only way `apply_backlog_drop` can
+    /// keep wall-clock alignment after `reset()` zeros the offset.
+    /// Verify it adds (not replaces) so callers can pass cumulative values.
+    #[test]
+    fn test_advance_time_offset_is_additive() {
+        let mut buf = StreamingAudioBuffer::new(16000, 80).unwrap();
+        buf.advance_time_offset(5.0);
+        assert!((buf.buffer_time_offset() - 5.0).abs() < 1e-9);
+        buf.advance_time_offset(3.0);
+        assert!((buf.buffer_time_offset() - 8.0).abs() < 1e-9);
+    }
+
+    /// Negative / zero arg is a no-op; reset semantics rely on this so
+    /// `apply_backlog_drop` can blindly call advance(prev+dropped_sec)
+    /// even when nothing was dropped.
+    #[test]
+    fn test_advance_time_offset_zero_is_noop() {
+        let mut buf = StreamingAudioBuffer::new(16000, 80).unwrap();
+        buf.advance_time_offset(2.5);
+        let before = buf.buffer_time_offset();
+        buf.advance_time_offset(0.0);
+        buf.advance_time_offset(-1.0);
+        assert!((buf.buffer_time_offset() - before).abs() < 1e-9);
     }
 
     #[test]

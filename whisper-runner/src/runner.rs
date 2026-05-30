@@ -4,14 +4,14 @@ use crate::{
     audio::trans::{AudioTensorProcessor, MelTensorProvider, PcmTensorProcessor},
     whisper::Decoder,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use candle_core::{Device, Tensor};
 use candle_transformers::models::whisper::Config;
 use candle_wrapper::models::token_id;
 use serde::Deserialize;
 use symphonia::core::io::MediaSource;
 use whisper_lib::whisper::{
-    model::WhisperLoaderImpl, segment::Segment, streaming::WhisperModelForStreaming, Task,
+    Task, model::WhisperLoaderImpl, segment::Segment, streaming::WhisperModelForStreaming,
 };
 
 #[derive(Debug, Deserialize, Clone)]
@@ -175,10 +175,10 @@ impl WhisperRunModel {
     }
 
     fn merge_segs_with_ts(segs: Vec<Segment>) -> Vec<Segment> {
-        if let Some(last) = segs.last() {
-            if !last.has_timestamp_tokens() {
-                return segs;
-            }
+        if let Some(last) = segs.last()
+            && !last.has_timestamp_tokens()
+        {
+            return segs;
         }
         // use seg.divide_and_merge to divide and merge segments
         segs.into_iter().fold(Vec::<Segment>::new(), |acc, seg| {

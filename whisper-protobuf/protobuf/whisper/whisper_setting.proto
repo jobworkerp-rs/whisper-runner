@@ -62,4 +62,16 @@ message StreamingConfig {
 
     // No-speech probability threshold. (Default: 0.5)
     float no_speech_threshold = 8;
+
+    // Maximum pending PCM buffer size in MB before forcing a backlog drop.
+    // The drop discards the oldest pending audio (rescuing nothing) and
+    // resumes recognition from the most recent `keep_after_drop_sec`
+    // seconds. Default: 500 (≈ 2.2 h at 16 kHz f32). Drops at this level
+    // imply recognition is hours behind realtime — the limit exists to
+    // bound memory, not to preserve UX.
+    optional uint32 max_pending_mb = 9;
+
+    // Audio retained after a backlog drop, in seconds. Default: 30 (the
+    // Whisper encoder's max input window).
+    optional double keep_after_drop_sec = 10;
 }

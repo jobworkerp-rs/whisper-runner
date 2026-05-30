@@ -3,7 +3,7 @@
 //! This module handles raw PCM audio data conversion and validation
 //! for use with the Whisper speech recognition model.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 use super::SAMPLE_RATE;
 
@@ -114,14 +114,22 @@ pub fn validate_and_normalize_pcm_args(
     })
 }
 
-/// Converts raw PCM bytes to f32 samples based on the given parameters.
-///
-/// # Arguments
-/// * `pcm_data` - Raw PCM bytes
-/// * `params` - Validated PCM parameters
-///
-/// # Returns
-/// Vec of f32 samples in mono format, normalized to [-1.0, 1.0]
+/// One-shot decode: validate proto-supplied PCM header values and
+/// convert the payload into mono f32 samples. Used by every PluginV2
+/// method that accepts PCM bytes from a proto arg.
+pub fn decode_pcm_bytes(
+    pcm: &[u8],
+    sample_rate: Option<u32>,
+    channels: Option<u32>,
+    bits_per_sample: Option<u32>,
+) -> Result<(PcmParams, Vec<f32>)> {
+    let params =
+        validate_and_normalize_pcm_args(sample_rate, channels, bits_per_sample, pcm.len())?;
+    let samples = bytes_to_f32_samples(pcm, &params)?;
+    Ok((params, samples))
+}
+
+/// Convert raw PCM bytes to mono f32 samples per the given params.
 pub fn bytes_to_f32_samples(pcm_data: &[u8], params: &PcmParams) -> Result<Vec<f32>> {
     let samples = match params.bits_per_sample {
         16 => convert_i16_to_f32(pcm_data)?,

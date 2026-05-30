@@ -16,3 +16,8 @@ Cargo.lock
 
 #mac backup
 ._*
+
+external/
+log/
+.env*
+
