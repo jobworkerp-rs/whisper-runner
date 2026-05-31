@@ -21,7 +21,7 @@ path = "src/streaming_test.rs"
 
 [dependencies]
 # V2 plugin ABI: PluginV2 trait, FFI types, register_plugin_v2! macro.
-jobworkerp-plugin-abi = { git = "https://gitea.sutr.app/jobworkerp-rs/jobworkerp-rs.git", branch = "main", package = "jobworkerp-plugin-abi" }
+jobworkerp-plugin-abi = { git = "https://gitea.sutr.app/jobworkerp-rs/jobworkerp-rs.git", branch = "fix-client-streaming", package = "jobworkerp-plugin-abi" }
 # Still needed for the proto types (MethodSchema, MethodJsonSchema, StreamingOutputType)
 # used to build the schema bytes returned via PluginV2::method_proto_map.
 jobworkerp-client = { path = "../modules/jobworkerp-client" }
@@ -62,7 +62,7 @@ tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true, features = ["log"] }
 tracing-chrome = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url = { workspace = true }
 # deprecated
 #wav = { workspace = true }

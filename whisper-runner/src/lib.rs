@@ -7,9 +7,16 @@ use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
 use jobworkerp_client::jobworkerp::data::{MethodJsonSchema, MethodSchema, StreamingOutputType};
 use jobworkerp_plugin_abi::{
-    OutputSink, register_plugin_v2,
+    register_plugin_v2,
+    sink::{FinalFeedChunk, OutputSinkWithFinal},
     v2::{CancelToken, HighLevelSink, PluginV2},
 };
+// Test-only re-exports: the test module wires its own output sink and
+// uses the `with_final` wrapper to drive the v2 feed channel. Keeping
+// these behind cfg(test) avoids dragging unused-import diagnostics into
+// the production build.
+#[cfg(test)]
+use jobworkerp_plugin_abi::{OutputSink, v2::HighLevelSinkWithFinal};
 use prost::Message;
 use runner::WhisperRunModel;
 use std::{
@@ -288,7 +295,13 @@ pub struct WhisperRunnerPlugin {
     task: Task,
     model_name: String,
     streaming_config: Option<whisper_protobuf::protobuf::whisper::StreamingConfig>,
-    client_stream_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    // Each item is a `(payload, is_final)` pair delivered by the host
+    // via the minor-1 `setup_client_stream_channel_v2` slot. Carrying
+    // the final flag in-band lets the inference task finalize on the
+    // sender's explicit signal instead of relying on the host to drop
+    // the sink — a guarantee the host's old close-on-final contract
+    // could break under graceful shutdown timing.
+    client_stream_rx: Option<mpsc::Receiver<FinalFeedChunk>>,
     token: Option<CancelToken>,
     /// Captured at `load()` so panic recovery can rebuild the model
     /// without help from the host (use_static=true plugins are never
@@ -315,6 +328,63 @@ impl Drop for WhisperRunnerPlugin {
 
 impl WhisperRunnerPlugin {
     pub fn new() -> Self {
+        // Install a plugin-local tracing subscriber so `tracing::*` calls
+        // from this cdylib actually surface. The host's `set_global_default`
+        // does NOT cross the cdylib boundary — tracing-core's
+        // `GLOBAL_DISPATCH` is a crate-local static and the plugin .so
+        // links its own copy. Without this, every `tracing::*` call
+        // inside the plugin is silently dropped.
+        //
+        // Output destination: if `WHISPER_PLUGIN_LOG_FILE` is set, the
+        // plugin appends to that path (O_APPEND => POSIX-atomic writes
+        // per syscall, so the host can point this at the same file it
+        // logs to without lines interleaving mid-record — provided
+        // neither side wraps the writer in a buffering layer that
+        // batches multiple records into one write). On open failure
+        // (permission, missing dir) the plugin falls back to stdout
+        // with a one-shot eprintln so the operator notices.
+        // Unset => stdout (default tracing_subscriber::fmt behaviour),
+        // matching hello_runner / test_runner / legacy_compat_test.
+        //
+        // `try_init` is idempotent so re-loading the cdylib is safe.
+        // EnvFilter::from_default_env keeps `RUST_LOG=whisper_runner=debug`
+        // working for ad-hoc verbosity.
+        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        if let Ok(path) = std::env::var("WHISPER_PLUGIN_LOG_FILE")
+            && !path.is_empty()
+        {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    // Arc<File> implements MakeWriter; each write_all on
+                    // an O_APPEND fd is atomic for PIPE_BUF-sized chunks
+                    // on Linux, which covers a single tracing record.
+                    let writer = std::sync::Arc::new(file);
+                    let _ = tracing_subscriber::fmt()
+                        .with_env_filter(env_filter)
+                        .with_ansi(false)
+                        .with_writer(writer)
+                        .try_init();
+                }
+                Err(e) => {
+                    eprintln!(
+                        "whisper-plugin: WHISPER_PLUGIN_LOG_FILE='{path}' open failed ({e}); \
+                         falling back to stdout"
+                    );
+                    let _ = tracing_subscriber::fmt()
+                        .with_env_filter(env_filter)
+                        .try_init();
+                }
+            }
+        } else {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .try_init();
+        }
         // 3 workers for the streaming pipeline: the feed-receive task
         // (always-on draining), the inference task (occupies one worker via
         // `block_in_place` during synchronous inference), and headroom for
@@ -762,13 +832,15 @@ fn run_with_panic_recovery<R>(
 
 /// Read the next chunk from a client-stream `Receiver`, racing against
 /// the optional cancellation token. Returns:
-/// - `Ok(Some(bytes))` on a received chunk
-/// - `Ok(None)` when the sender is dropped (host EOF)
+/// - `Ok(Some((bytes, is_final)))` on a received chunk; the `is_final`
+///   flag is the in-band EOF signal from the minor-1 ABI
+/// - `Ok(None)` when the sender is dropped (fallback EOF used when the
+///   host crashes or otherwise closes without sending `is_final=true`)
 /// - `Err("cancelled")` when the token fires first
 async fn recv_or_cancelled(
-    rx: &mut mpsc::Receiver<Vec<u8>>,
+    rx: &mut mpsc::Receiver<FinalFeedChunk>,
     token: Option<&CancelToken>,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<FinalFeedChunk>, String> {
     match token {
         Some(t) => tokio::select! {
             biased;
@@ -867,7 +939,10 @@ impl PluginV2 for WhisperRunnerPlugin {
         }
     }
 
-    async fn setup_client_stream_channel(&mut self, using: Option<&str>) -> Option<OutputSink> {
+    async fn setup_client_stream_channel_v2(
+        &mut self,
+        using: Option<&str>,
+    ) -> Option<OutputSinkWithFinal> {
         if using != Some(METHOD_RUN_STREAMING) {
             return None;
         }
@@ -878,14 +953,14 @@ impl PluginV2 for WhisperRunnerPlugin {
         // down) before starting a new one.
         if self.client_stream_rx.is_some() {
             tracing::warn!(
-                "setup_client_stream_channel called twice without consuming the prior receiver; \
+                "setup_client_stream_channel_v2 called twice without consuming the prior receiver; \
                  refusing to overwrite"
             );
             return None;
         }
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
+        let (tx, rx) = mpsc::channel::<FinalFeedChunk>(32);
         self.client_stream_rx = Some(rx);
-        Some(OutputSink::from_sender(tx))
+        Some(OutputSinkWithFinal::from_sender(tx))
     }
 
     fn set_cancellation_token(&mut self, token: CancelToken) {
@@ -1225,7 +1300,7 @@ impl WhisperRunnerPlugin {
     /// PCM buffer and flag backlog drops. Never blocks on inference/output.
     fn spawn_feed_task(
         handle: &tokio::runtime::Handle,
-        mut rx: mpsc::Receiver<Vec<u8>>,
+        mut rx: mpsc::Receiver<FinalFeedChunk>,
         token: Option<CancelToken>,
         shared: Arc<Mutex<PendingState>>,
         notify: Arc<Notify>,
@@ -1233,7 +1308,22 @@ impl WhisperRunnerPlugin {
         handle.spawn(async move {
             loop {
                 match recv_or_cancelled(&mut rx, token.as_ref()).await {
-                    Ok(Some(data)) => {
+                    Ok(Some((data, is_final))) => {
+                        // Empty keepalive chunks are normally skipped, but
+                        // `is_final=true` may legitimately arrive on an
+                        // empty payload to signal end-of-stream after the
+                        // last audio chunk has already been forwarded.
+                        // Treat such a chunk as a pure EOF marker.
+                        if data.is_empty() {
+                            if is_final {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.eof = true;
+                                }
+                                notify.notify_one();
+                                return;
+                            }
+                            continue;
+                        }
                         let arg = match WhisperStreamingArg::decode(data.as_slice()) {
                             Ok(a) => a,
                             Err(e) => {
@@ -1245,7 +1335,19 @@ impl WhisperRunnerPlugin {
                                 return;
                             }
                         };
+                        // arg.pcm_data may be empty even after a successful
+                        // decode (proto carried metadata only). Apply the
+                        // same is_final-vs-skip rule as above so a metadata
+                        // heartbeat that also carries is_final terminates
+                        // the stream cleanly.
                         if arg.pcm_data.is_empty() {
+                            if is_final {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.eof = true;
+                                }
+                                notify.notify_one();
+                                return;
+                            }
                             continue;
                         }
                         let (params, samples) = match decode_pcm_bytes(
@@ -1294,10 +1396,26 @@ impl WhisperRunnerPlugin {
                             if pending_bytes > s.max_pending_bytes || trend {
                                 s.drop_requested = true;
                             }
+                            // Mark EOF after appending the chunk so the
+                            // inference task finalizes against the actual
+                            // last audio rather than an empty trailing
+                            // window. Setting eof before notify lets the
+                            // single notify wake serve both signals.
+                            if is_final {
+                                s.eof = true;
+                            }
                         }
                         notify.notify_one();
+                        if is_final {
+                            return;
+                        }
                     }
                     Ok(None) => {
+                        // Fallback EOF: the host dropped the sender
+                        // without sending is_final=true. Should not
+                        // happen under a healthy minor-1 host but kept
+                        // as defence in depth (e.g. host crash, sender
+                        // dropped due to bug).
                         if let Ok(mut s) = shared.lock() {
                             s.eof = true;
                         }
@@ -2277,7 +2395,12 @@ mod tests {
         // WHISPER_* concurrently either. Per-test tokio runtimes are
         // multi-threaded but don't read WHISPER_* themselves.
         unsafe {
-            std::env::set_var("WHISPER_MODEL", "Tiny");
+            // WhichModel::from() compares case-sensitively against
+            // lower-case names; "Tiny" silently falls through to the
+            // default arm (LargeV3) and triggers a multi-GB download
+            // on every test run, which times out under CI. Use the
+            // canonical lower-case form so the actual tiny model loads.
+            std::env::set_var("WHISPER_MODEL", "tiny");
             std::env::set_var("WHISPER_USE_CPU", "true");
             std::env::set_var("WHISPER_QUANTIZED", "false");
         }
@@ -2302,7 +2425,11 @@ mod tests {
         streaming: Option<whisper_protobuf::protobuf::whisper::StreamingConfig>,
     ) -> Vec<u8> {
         let settings = WhisperSetting {
-            model: Some("Tiny".to_string()),
+            // Lower-case name: matches WhichModel::from()'s
+            // case-sensitive match arms; otherwise it falls through
+            // to LargeV3 and pulls the multi-GB checkpoint over the
+            // wire, which times out CI.
+            model: Some("tiny".to_string()),
             use_cpu: true,
             quantized: false,
             timestamps: false,
@@ -2323,7 +2450,7 @@ mod tests {
         args: Vec<u8>,
         setup: impl FnOnce(&mut WhisperRunnerPlugin),
     ) -> (
-        HighLevelSink,
+        HighLevelSinkWithFinal,
         mpsc::Receiver<Vec<u8>>,
         tokio::task::JoinHandle<Result<HashMap<String, String>, String>>,
     ) {
@@ -2339,7 +2466,7 @@ mod tests {
         setup: impl FnOnce(&mut WhisperRunnerPlugin),
         settings_bytes: Vec<u8>,
     ) -> (
-        HighLevelSink,
+        HighLevelSinkWithFinal,
         mpsc::Receiver<Vec<u8>>,
         tokio::task::JoinHandle<Result<HashMap<String, String>, String>>,
     ) {
@@ -2347,10 +2474,10 @@ mod tests {
         plugin.load(settings_bytes).await.expect("load");
         setup(&mut plugin);
         let in_sink = plugin
-            .setup_client_stream_channel(Some(METHOD_RUN_STREAMING))
+            .setup_client_stream_channel_v2(Some(METHOD_RUN_STREAMING))
             .await
             .expect("in sink");
-        let in_hl = HighLevelSink::from_ffi(in_sink);
+        let in_hl = HighLevelSinkWithFinal::from_ffi(in_sink);
         let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(32);
         let out_sink = HighLevelSink::from_ffi(OutputSink::from_sender(out_tx));
         let plugin = Arc::new(tokio::sync::Mutex::new(plugin));
@@ -2661,38 +2788,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_setup_client_stream_channel_returns_sink_for_streaming() {
+    async fn test_setup_client_stream_channel_v2_returns_sink_for_streaming() {
         let mut plugin = WhisperRunnerPlugin::new();
         assert!(
             plugin
-                .setup_client_stream_channel(Some(METHOD_RUN_STREAMING))
+                .setup_client_stream_channel_v2(Some(METHOD_RUN_STREAMING))
                 .await
                 .is_some()
         );
 
-        // Non-streaming methods always return None.
+        // Non-streaming methods always return None — v2 is gated on the
+        // same `using` value as v1 was, so the host falls back through
+        // its own ladder (v2 None → v1 None → no streaming).
         let mut plugin2 = WhisperRunnerPlugin::new();
         assert!(
             plugin2
-                .setup_client_stream_channel(Some(METHOD_RUN_WITH_URL))
+                .setup_client_stream_channel_v2(Some(METHOD_RUN_WITH_URL))
                 .await
                 .is_none()
         );
-        assert!(plugin2.setup_client_stream_channel(None).await.is_none());
+        assert!(plugin2.setup_client_stream_channel_v2(None).await.is_none());
     }
 
-    /// Fix-12: a second `setup_client_stream_channel` call must NOT
-    /// overwrite the prior receiver (silent message loss). The host
-    /// is required to tear down the prior session first.
+    /// A second `setup_client_stream_channel_v2` call must NOT overwrite
+    /// the prior receiver (silent message loss). The host is required
+    /// to tear down the prior session first (or, in practice, to let
+    /// run_stream consume the receiver via `.take()` before requesting
+    /// a fresh channel for the next job).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_setup_client_stream_channel_refuses_double_call() {
+    async fn test_setup_client_stream_channel_v2_refuses_double_call() {
         let mut plugin = WhisperRunnerPlugin::new();
         let first = plugin
-            .setup_client_stream_channel(Some(METHOD_RUN_STREAMING))
+            .setup_client_stream_channel_v2(Some(METHOD_RUN_STREAMING))
             .await;
         assert!(first.is_some(), "first call should succeed");
         let second = plugin
-            .setup_client_stream_channel(Some(METHOD_RUN_STREAMING))
+            .setup_client_stream_channel_v2(Some(METHOD_RUN_STREAMING))
             .await;
         assert!(
             second.is_none(),
@@ -2792,7 +2923,7 @@ mod tests {
         // EOF finalize.
         let huge = vec![0u8; (29.0 * 16000.0) as usize * 2];
         in_hl
-            .send(streaming_arg_bytes(huge, 16000))
+            .send(streaming_arg_bytes(huge, 16000), false)
             .await
             .expect("feed huge chunk");
         drop(in_hl);
@@ -2848,7 +2979,7 @@ mod tests {
         // un-split this would overflow positional embedding.
         let long = vec![0u8; (45.0 * 16000.0) as usize * 2];
         in_hl
-            .send(streaming_arg_bytes(long, 16000))
+            .send(streaming_arg_bytes(long, 16000), false)
             .await
             .expect("feed long chunk");
         drop(in_hl);
@@ -2903,7 +3034,7 @@ mod tests {
 
         // Send the clip at its native 22.05 kHz via the feed channel.
         in_hl
-            .send(streaming_arg_bytes(wav_data[44..].to_vec(), 22050))
+            .send(streaming_arg_bytes(wav_data[44..].to_vec(), 22050), false)
             .await
             .expect("feed 22.05 kHz chunk");
         drop(in_hl);
@@ -2976,7 +3107,7 @@ mod tests {
         let sample_path = test_samples_dir().join("LJ025-0076.wav");
         let wav_data = std::fs::read(&sample_path).expect("read wav");
         in_hl
-            .send(streaming_arg_bytes(wav_data[44..].to_vec(), 22050))
+            .send(streaming_arg_bytes(wav_data[44..].to_vec(), 22050), false)
             .await
             .expect("feed chunk send");
         drop(in_hl);
@@ -3027,7 +3158,7 @@ mod tests {
                 bits_per_sample: Some(16),
                 lang: 0,
             };
-            if in_hl.send(chunk.encode_to_vec()).await.is_err() {
+            if in_hl.send(chunk.encode_to_vec(), false).await.is_err() {
                 tail_send_failed = true;
                 break;
             }
@@ -3059,7 +3190,7 @@ mod tests {
         let (in_hl, _out_rx, join) = start_run_stream(Vec::new(), |_| {}).await;
         // Send raw garbage bytes that will fail WhisperStreamingArg::decode.
         in_hl
-            .send(vec![0xff, 0xfe, 0xfd, 0xfc])
+            .send(vec![0xff, 0xfe, 0xfd, 0xfc], false)
             .await
             .expect("feed send");
         drop(in_hl);
@@ -3165,11 +3296,10 @@ mod tests {
         let (in_hl, mut out_rx, join) = start_run_stream(Vec::new(), |_| {}).await;
 
         in_hl
-            .send(streaming_arg_bytes_with_lang(
-                wav_data[44..].to_vec(),
-                22050,
-                Language::En,
-            ))
+            .send(
+                streaming_arg_bytes_with_lang(wav_data[44..].to_vec(), 22050, Language::En),
+                false,
+            )
             .await
             .expect("feed chunk send");
         drop(in_hl);
@@ -3212,7 +3342,7 @@ mod tests {
         // race we're exercising is exactly the one where inference
         // hasn't yet woken to build its processor.
         in_hl
-            .send(streaming_arg_bytes(wav_data[44..].to_vec(), 22050))
+            .send(streaming_arg_bytes(wav_data[44..].to_vec(), 22050), false)
             .await
             .expect("feed valid chunk");
         // Immediately follow with garbage so FeedDecodeError races the
@@ -3220,7 +3350,7 @@ mod tests {
         // when the malformed chunk lands before the lazy processor
         // build runs.
         in_hl
-            .send(vec![0xff, 0xfe, 0xfd, 0xfc])
+            .send(vec![0xff, 0xfe, 0xfd, 0xfc], false)
             .await
             .expect("feed garbage");
         drop(in_hl);
@@ -3276,30 +3406,31 @@ mod tests {
         let (in_hl, mut out_rx, join) = start_run_stream(initial_args, |_| {}).await;
 
         // Drain the pre-error output so the rescue chunk is the only
-        // thing left in the channel. We wait up to ~10 s for the
-        // first chunk (inference latency on Tiny + CPU), then end the
-        // drain once a quiet period suggests the processor has parked.
-        let mut pre_error_count = 0usize;
-        for _ in 0..60 {
+        // thing left in the channel. The seed is an 8.4 s clip and
+        // Tiny inference on CPU finishes in a few seconds locally but
+        // can take longer under CI load, so wait up to 30 s for the
+        // first chunk and then close the drain on the first 250 ms
+        // quiet window (signals the processor has parked).
+        let first = tokio::time::timeout(std::time::Duration::from_secs(30), out_rx.recv()).await;
+        match first {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                panic!("stream closed before producing any pre-error output — test setup is wrong")
+            }
+            Err(_) => panic!(
+                "inference task produced no output from the seed within 30s — test setup is wrong"
+            ),
+        }
+        for _ in 0..40 {
             match tokio::time::timeout(std::time::Duration::from_millis(250), out_rx.recv()).await {
-                Ok(Some(_)) => {
-                    pre_error_count += 1;
-                }
+                Ok(Some(_)) => continue,
                 Ok(None) => break,
-                Err(_) => {
-                    if pre_error_count > 0 {
-                        break;
-                    }
-                }
+                Err(_) => break, // quiet window after at least one chunk
             }
         }
-        assert!(
-            pre_error_count > 0,
-            "inference task produced no output from the seed — test setup is wrong"
-        );
 
         in_hl
-            .send(vec![0xff, 0xfe, 0xfd, 0xfc])
+            .send(vec![0xff, 0xfe, 0xfd, 0xfc], false)
             .await
             .expect("feed garbage");
         drop(in_hl);
@@ -3391,5 +3522,134 @@ mod tests {
         let merged = WhisperRunnerPlugin::merge_rescue_segments(carried, final_out);
         assert_eq!(merged.new_confirmed_segments.len(), 1);
         assert_eq!(merged.new_confirmed_segments[0].text, "only-process");
+    }
+
+    /// In-band `is_final=true` must terminate `run_stream` without the
+    /// host dropping the sender. Reproduces the host-side stuck scenario
+    /// that the minor-1 ABI was introduced to fix: the test keeps
+    /// `in_hl` alive (no `drop`) past the join, so the only EOF signal
+    /// is the `is_final` flag carried with the last feed chunk. A
+    /// regression that ignores `is_final` would block on the receiver
+    /// forever and hit the test timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_run_stream_is_final_chunk_triggers_return() {
+        let sample_path = test_samples_dir().join("LJ025-0076.wav");
+        let wav_data = std::fs::read(&sample_path).expect("read wav");
+        let (in_hl, mut out_rx, join) = start_run_stream(Vec::new(), |_| {}).await;
+
+        in_hl
+            .send(streaming_arg_bytes(wav_data[44..].to_vec(), 22050), true)
+            .await
+            .expect("feed final chunk");
+        // Deliberately do NOT drop in_hl — the in-band is_final must be
+        // the EOF signal that ends the stream.
+        let in_hl_kept_alive = in_hl;
+
+        let drain = tokio::spawn(async move {
+            let mut got_final = false;
+            while let Some(bytes) = out_rx.recv().await {
+                if let Ok(r) = WhisperStreamingResult::decode(bytes.as_slice())
+                    && r.is_final
+                {
+                    got_final = true;
+                }
+            }
+            got_final
+        });
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(60), join)
+            .await
+            .expect("run_stream did not return within timeout — is_final was ignored")
+            .expect("join")
+            .expect("run_stream Ok");
+        let _: HashMap<String, String> = result;
+
+        // Now it is safe to release the input sink; the assertion below
+        // confirms the inference task finalized on is_final, not on a
+        // channel-close fallback.
+        drop(in_hl_kept_alive);
+
+        let got_final = drain.await.expect("drain join");
+        assert!(
+            got_final,
+            "no is_final=true chunk emitted before run_stream returned"
+        );
+    }
+
+    /// Review item (c) regression test: the same plugin instance must
+    /// handle two back-to-back `run_stream` invocations without leaking
+    /// state or wedging the worker pool. Each iteration runs a full
+    /// setup → feed-with-is_final → join cycle on a fresh
+    /// client-stream channel. A regression that fails to clear
+    /// `client_stream_rx` between runs would make the second
+    /// `setup_client_stream_channel_v2` call return None (refusing to
+    /// overwrite), tripping the unwrap below.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn test_run_stream_runs_twice_with_is_final() {
+        let mut plugin = create_test_plugin();
+        plugin.load(tiny_settings_bytes()).await.expect("load");
+
+        let sample_path = test_samples_dir().join("LJ025-0076.wav");
+        let wav_data = std::fs::read(&sample_path).expect("read wav");
+
+        let plugin = Arc::new(tokio::sync::Mutex::new(plugin));
+
+        for iter in 0..2usize {
+            let in_sink = {
+                let mut p = plugin.lock().await;
+                p.setup_client_stream_channel_v2(Some(METHOD_RUN_STREAMING))
+                    .await
+                    .unwrap_or_else(|| {
+                        panic!("iter {iter}: setup_client_stream_channel_v2 refused")
+                    })
+            };
+            let in_hl = HighLevelSinkWithFinal::from_ffi(in_sink);
+            let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(32);
+            let out_sink = HighLevelSink::from_ffi(OutputSink::from_sender(out_tx));
+
+            let plugin_clone = plugin.clone();
+            let join = tokio::spawn(async move {
+                let mut p = plugin_clone.lock().await;
+                p.run_stream(
+                    Vec::new(),
+                    HashMap::new(),
+                    Some(METHOD_RUN_STREAMING.to_string()),
+                    out_sink,
+                )
+                .await
+            });
+
+            in_hl
+                .send(streaming_arg_bytes(wav_data[44..].to_vec(), 22050), true)
+                .await
+                .unwrap_or_else(|e| panic!("iter {iter}: feed send failed: {e}"));
+
+            let drain = tokio::spawn(async move {
+                let mut got_final = false;
+                while let Some(bytes) = out_rx.recv().await {
+                    if let Ok(r) = WhisperStreamingResult::decode(bytes.as_slice())
+                        && r.is_final
+                    {
+                        got_final = true;
+                    }
+                }
+                got_final
+            });
+
+            let result = tokio::time::timeout(std::time::Duration::from_secs(60), join)
+                .await
+                .unwrap_or_else(|_| panic!("iter {iter}: run_stream did not return in 60s"))
+                .unwrap_or_else(|e| panic!("iter {iter}: join: {e:?}"))
+                .unwrap_or_else(|e| panic!("iter {iter}: run_stream Err: {e}"));
+            let _: HashMap<String, String> = result;
+
+            // Release the input sink so the next iteration's drop-of-rx
+            // path is clean; drop after join to prove is_final (not
+            // close) terminated the stream.
+            drop(in_hl);
+
+            let got_final = drain.await.expect("drain join");
+            assert!(got_final, "iter {iter}: no is_final=true chunk emitted");
+        }
     }
 }
