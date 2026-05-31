@@ -2,7 +2,7 @@ use anyhow::anyhow;
 use hound;
 use std::io::ErrorKind;
 use symphonia::core::audio::{AudioBuffer, Channels, Signal, SignalSpec};
-use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions};
 use symphonia::core::conv::FromSample;
 use symphonia::core::errors::Error;
 use symphonia::core::errors::Result;
@@ -178,10 +178,10 @@ impl AudioNormalizedDecoder {
         loop {
             let buf_opt = self.decode_buffered_next(self.buf_duration_sec)?;
             if buf_opt.is_none() {
-                if let Some(sbuf) = self.sample_buf.as_ref() {
-                    if sbuf.frames() > 0 {
-                        return Ok(self.sample_buf.as_ref());
-                    }
+                if let Some(sbuf) = self.sample_buf.as_ref()
+                    && sbuf.frames() > 0
+                {
+                    return Ok(self.sample_buf.as_ref());
                 }
                 return Ok(None);
             }

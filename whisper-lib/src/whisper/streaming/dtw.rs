@@ -258,6 +258,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::needless_range_loop)]
     fn test_path_to_timestamps_end_to_end_with_dtw() {
         // Full pipeline: attention matrix → DTW → timestamps
         // 3 tokens attending to different frame regions in 10 frames

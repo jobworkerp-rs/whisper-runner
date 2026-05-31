@@ -27,6 +27,7 @@ use crate::whisper::token_utils::{build_suppress_tokens, resolve_special_tokens}
 type DecodeStreamingResult = (Vec<u32>, Vec<f32>, usize, Vec<(usize, Tensor)>);
 
 /// Configuration for streaming processing.
+#[derive(Debug, Clone)]
 pub struct StreamingConfig {
     pub min_chunk_sec: f64,
     pub buffer_trimming_sec: f64,
@@ -110,6 +111,10 @@ impl StreamingProcessor {
         device: Device,
         model_name: &str,
         config: StreamingConfig,
+        // Source PCM sample rate. When != Whisper's 16 kHz, the audio buffer
+        // constructs an internal StreamingResampler so callers may feed raw
+        // chunks without pre-resampling.
+        source_sample_rate: u32,
     ) -> Result<Self> {
         let (n_mel, n_decoder_layers, n_decoder_heads, use_align_att, max_context_tokens) = {
             let model_guard = model
@@ -180,7 +185,7 @@ impl StreamingProcessor {
             .map(|lang| token_id(&tokenizer, &format!("<|{lang}|>")))
             .transpose()?;
 
-        let audio_buffer = StreamingAudioBuffer::new(16000, n_mel)?;
+        let audio_buffer = StreamingAudioBuffer::new(source_sample_rate, n_mel)?;
 
         Ok(Self {
             model,
@@ -259,6 +264,35 @@ impl StreamingProcessor {
         // Check minimum chunk duration
         if self.audio_buffer.duration() < self.config.min_chunk_sec {
             return Ok(None);
+        }
+
+        // Hard cap: Whisper's encoder positional embedding is fixed at
+        // 1500 frames (= 30 s of 16 kHz audio). If buffer_trimming_sec is
+        // mis-tuned, the trim cycle gets blocked by an absent commit, or
+        // the caller hands us a long PCM in one go, the buffer can grow
+        // past this limit and `encoder_forward` would panic with a
+        // narrow-out-of-range error. Force a tail-keep trim before
+        // touching the encoder so the call always sees ≤ CHUNK_LENGTH of
+        // audio. The discarded prefix is treated like apply_backlog_drop:
+        // commits and tentative tokens are kept, the buffer's
+        // `buffer_time_offset` advances by the dropped duration.
+        const ENCODER_TAIL_MARGIN_SEC: f64 = 1.0;
+        let cap_sec = (crate::whisper::CHUNK_LENGTH as f64 - ENCODER_TAIL_MARGIN_SEC).max(1.0);
+        if self.audio_buffer.duration() > cap_sec {
+            let drop_to =
+                self.audio_buffer.buffer_time_offset() + (self.audio_buffer.duration() - cap_sec);
+            tracing::warn!(
+                "process_chunk: buffer {:.2}s exceeded encoder cap {:.2}s; trimming prefix to {:.2}s",
+                self.audio_buffer.duration(),
+                cap_sec,
+                drop_to,
+            );
+            self.hypothesis_buffer.trim_committed_before(drop_to);
+            self.hypothesis_buffer.trim_tentative_before(drop_to);
+            self.audio_buffer.trim_before(drop_to);
+            if let Some(ref mut policy) = self.policy {
+                policy.reset();
+            }
         }
 
         // Build prompt from committed tokens (Python's prompt())
@@ -473,7 +507,7 @@ impl StreamingProcessor {
             .decode(&tentative_ids, true)
             .unwrap_or_default();
 
-        let current_offset = self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
+        let current_offset = self.current_time_offset();
 
         // Stalling detection: if no committed tokens for too long, reset
         if !new_committed.is_empty() {
@@ -554,7 +588,7 @@ impl StreamingProcessor {
             final_segments.push(segment);
         }
 
-        let current_offset = self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
+        let current_offset = self.current_time_offset();
 
         Ok(StreamingOutput {
             new_confirmed_segments: final_segments,
@@ -577,6 +611,40 @@ impl StreamingProcessor {
         self.last_commit_time = 0.0;
         self.post_trim_guard_rounds = 0;
         Ok(())
+    }
+
+    /// Reset the session while preserving the detected language token.
+    /// Used when the real-time pipeline drops backlogged audio and starts
+    /// a fresh segment: re-detecting the language would add an extra
+    /// encoder/decoder pass exactly when inference is already behind, and
+    /// the language does not change mid-utterance.
+    pub fn reset_keep_language(&mut self) -> Result<()> {
+        self.audio_buffer.reset();
+        self.hypothesis_buffer.reset();
+        if let Some(ref mut policy) = self.policy {
+            policy.reset();
+        }
+        self.committed.clear();
+        self.context_tokens.clear();
+        self.last_commit_time = 0.0;
+        self.post_trim_guard_rounds = 0;
+        Ok(())
+    }
+
+    /// Advance the audio buffer's absolute time offset by `dropped_sec`.
+    /// Call after `reset_keep_language()` (buffer empty) when the pipeline
+    /// discarded `dropped_sec` of un-processed audio, so timestamps of the
+    /// resumed segment stay aligned with wall-clock input time.
+    pub fn advance_time_offset(&mut self, dropped_sec: f64) {
+        self.audio_buffer.advance_time_offset(dropped_sec);
+    }
+
+    /// Absolute wall-clock time of the audio buffer's trailing edge.
+    /// Equals `buffer_time_offset + duration`. Use this as the single
+    /// source of truth for "where in the stream are we right now" so
+    /// callers (apply_backlog_drop, telemetry, etc.) cannot drift apart.
+    pub fn current_time_offset(&self) -> f64 {
+        self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration()
     }
 
     /// Internal: greedy decode with AlignAtt stop condition and repetition detection.
@@ -739,7 +807,7 @@ impl StreamingProcessor {
             .tokenizer
             .decode(&tentative_ids, true)
             .unwrap_or_default();
-        let current_offset = self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration();
+        let current_offset = self.current_time_offset();
         StreamingOutput {
             new_confirmed_segments: Vec::new(),
             tentative_text,
@@ -968,7 +1036,7 @@ impl StreamingProcessor {
             BufferTrimmingMode::Segment => self.config.min_chunk_sec,
             BufferTrimmingMode::Sentence => self.config.min_chunk_sec * 2.0,
         };
-        self.audio_buffer.buffer_time_offset() + self.audio_buffer.duration() - keep
+        self.current_time_offset() - keep
     }
 }
 
@@ -1708,7 +1776,7 @@ mod tests {
             if text
                 .chars()
                 .last()
-                .map_or(false, |c| sentence_ends.contains(&c))
+                .is_some_and(|c| sentence_ends.contains(&c))
             {
                 sentences.push(token.end);
             }
@@ -1739,7 +1807,7 @@ mod tests {
             if text
                 .chars()
                 .last()
-                .map_or(false, |c| sentence_ends.contains(&c))
+                .is_some_and(|c| sentence_ends.contains(&c))
             {
                 sentences.push(token.end);
             }
@@ -1770,7 +1838,7 @@ mod tests {
             if text
                 .chars()
                 .last()
-                .map_or(false, |c| sentence_ends.contains(&c))
+                .is_some_and(|c| sentence_ends.contains(&c))
             {
                 sentences.push(token.end);
             }

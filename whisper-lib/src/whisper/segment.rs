@@ -213,7 +213,7 @@ mod test {
                 compression_ratio: 0.0,
             },
         };
-        let expected = vec![
+        let expected = [
             Segment {
                 start: 127.54,
                 duration: 4.80,

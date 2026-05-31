@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::audio::trans::MelTensorProvider;
 use crate::audio::{HOP_LENGTH, SAMPLE_RATE};
-use anyhow::{anyhow, Error as E, Result};
+use anyhow::{Error as E, Result, anyhow};
 use candle_core::{Device, IndexOp, Tensor};
 use candle_nn::ops::softmax;
 use candle_transformers::models::whisper::{
@@ -26,14 +26,14 @@ use candle_transformers::models::whisper::{
 use candle_wrapper::{models::token_id, whisper::WhisperWrapper};
 // use clap::ValueEnum;
 use rand::{
-    distr::{weighted::WeightedIndex, Distribution},
     SeedableRng,
+    distr::{Distribution, weighted::WeightedIndex},
 };
 // use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 use whisper_lib::whisper::{
-    segment::{DecodingResult, Segment},
     Task,
+    segment::{DecodingResult, Segment},
 };
 
 // Audio parameters. (same as whisper-lib)

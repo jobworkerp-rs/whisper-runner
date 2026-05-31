@@ -1,9 +1,12 @@
 [package]
 name = "whisper-runner"
 version = "0.0.1"
-edition = "2021"
+edition = "2024"
 
 [lib]
+# `dylib` exports the V2 FFI symbol (`load_multi_method_plugin_v2`) for
+# the host loader; `lib` (rlib) lets the in-tree binaries below import
+# `whisper_runner::WhisperRunnerPlugin` directly. Same combo as V1.
 crate-type = ["dylib", "lib"]
 
 [[bin]]
@@ -17,6 +20,10 @@ path = "src/streaming_test.rs"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+# V2 plugin ABI: PluginV2 trait, FFI types, register_plugin_v2! macro.
+jobworkerp-plugin-abi = { git = "https://gitea.sutr.app/jobworkerp-rs/jobworkerp-rs.git", branch = "fix-client-streaming", package = "jobworkerp-plugin-abi" }
+# Still needed for the proto types (MethodSchema, MethodJsonSchema, StreamingOutputType)
+# used to build the schema bytes returned via PluginV2::method_proto_map.
 jobworkerp-client = { path = "../modules/jobworkerp-client" }
 candle-wrapper = { path = "../modules/candle-wrapper" }
 whisper-lib = { path = "../whisper-lib" }
@@ -55,7 +62,7 @@ tokio-stream = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true, features = ["log"] }
 tracing-chrome = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url = { workspace = true }
 # deprecated
 #wav = { workspace = true }
