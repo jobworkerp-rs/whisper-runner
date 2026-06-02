@@ -1188,6 +1188,11 @@ impl PluginV2 for WhisperRunnerPlugin {
                     .and_then(|v| v.parse().ok())
             })
             .unwrap_or(DEFAULT_KEEP_AFTER_DROP_SEC);
+        // See StreamingConfig.drain_final_backlog (whisper-protobuf).
+        let drain_final_backlog = cfg_proto
+            .as_ref()
+            .and_then(|c| c.drain_final_backlog)
+            .unwrap_or(false);
         let max_pending_bytes = max_pending_mb * 1024 * 1024;
         let shared = Arc::new(Mutex::new(PendingState::new(
             keep_after_drop_sec,
@@ -1245,6 +1250,7 @@ impl PluginV2 for WhisperRunnerPlugin {
             notify.clone(),
             token_for_infer,
             recovery,
+            drain_final_backlog,
         );
 
         // Race the two tasks instead of joining unconditionally. tokio::join!
@@ -1493,6 +1499,8 @@ impl WhisperRunnerPlugin {
         // current job but the plugin will be effectively wedged until
         // restart.
         recovery: Option<PanicRecoveryContext>,
+        // See StreamingConfig.drain_final_backlog (whisper-protobuf).
+        drain_final_backlog: bool,
     ) -> tokio::task::JoinHandle<Result<HashMap<String, String>, String>> {
         handle.spawn(async move {
             // Built lazily alongside the StreamingProcessor below so the
@@ -1524,7 +1532,7 @@ impl WhisperRunnerPlugin {
                 loop {
                     // The lock is held only across plain field accesses;
                     // never across `.await` (see PendingState doc).
-                    let (mut pcm, eof, do_drop, stop) = {
+                    let (mut pcm, mut eof, do_drop, stop) = {
                         let mut s = shared.lock().map_err(|e| format!("lock: {e}"))?;
                         if let Some(reason) = s.stop.take() {
                             // Take pcm too so Fix-8 can finalize residual
@@ -1837,6 +1845,12 @@ impl WhisperRunnerPlugin {
                         )?;
                     }
 
+                    // Default EOF policy gate; see
+                    // StreamingConfig.drain_final_backlog for rationale.
+                    if eof && !drain_final_backlog {
+                        Self::apply_eof_backlog_discard(&mut pcm, source_sample_rate);
+                    }
+
                     if !pcm.is_empty() {
                         // Cap each feed_pcm_and_process call so we make
                         // progress through long pending backlogs (multi-
@@ -1906,6 +1920,22 @@ impl WhisperRunnerPlugin {
                                 }
                             }
                             cursor = end;
+
+                            // Mid-slice EOF observation: stop draining
+                            // pre-finish encoder rounds as soon as the
+                            // feed task commits `is_final=true`. Only
+                            // applied under the discard policy; under
+                            // `drain_final_backlog` the contract is to
+                            // process every fed sample before finalize,
+                            // so we let the slice loop run to the end.
+                            // The post-loop `if eof` branch handles the
+                            // actual finalize.
+                            if !drain_final_backlog
+                                && shared.lock().map(|s| s.eof).unwrap_or(false)
+                            {
+                                eof = true;
+                                break;
+                            }
                         }
                     }
 
@@ -1930,6 +1960,25 @@ impl WhisperRunnerPlugin {
                 }
             }
         })
+    }
+
+    /// Discard the entire pending PCM at `is_final=true` so the
+    /// inference task goes straight to `processor.finish()` without
+    /// running another encoder round on the tail. See
+    /// `StreamingConfig.drain_final_backlog` for the rationale and
+    /// trade-off (the recognised text covers only what the encoder had
+    /// already processed; any audio waiting in the backlog is lost).
+    fn apply_eof_backlog_discard(pcm: &mut Vec<f32>, source_sample_rate: u32) {
+        if pcm.is_empty() {
+            return;
+        }
+        let dropped = pcm.len();
+        let dropped_sec = dropped as f64 / source_sample_rate.max(1) as f64;
+        pcm.clear();
+        tracing::warn!(
+            "EOF backlog discard: dropped {dropped} samples (~{dropped_sec:.2}s); \
+             set StreamingConfig.drain_final_backlog=true to keep the full transcript"
+        );
     }
 
     /// Drop backlogged audio without sending a rescue chunk.
@@ -2971,6 +3020,13 @@ mod tests {
         let settings =
             tiny_settings_bytes_with(Some(whisper_protobuf::protobuf::whisper::StreamingConfig {
                 max_pending_mb: Some(64), // > 45 s f32 (~2.88 MB) → no backlog drop
+                // Opt out of the EOF discard policy so the assertion below
+                // can still observe the full 45 s transcript; with the
+                // default `false` the inference task would jump straight
+                // to `processor.finish()` on `is_final=true` and the
+                // final offset would track however much audio the
+                // encoder had already consumed, not the input length.
+                drain_final_backlog: Some(true),
                 ..Default::default()
             }));
         let (in_hl, mut out_rx, join) = start_run_stream_with(Vec::new(), |_| {}, settings).await;
@@ -3030,7 +3086,15 @@ mod tests {
     async fn test_run_stream_empty_args_first_feed_sets_sample_rate() {
         let sample_path = test_samples_dir().join("LJ025-0076.wav");
         let wav_data = std::fs::read(&sample_path).expect("read wav");
-        let (in_hl, mut out_rx, join) = start_run_stream(Vec::new(), |_| {}).await;
+        // `drain_final_backlog=true` so the assertion can observe the
+        // full ~8.4 s transcript on `current_offset` instead of whatever
+        // chunk the encoder happened to be on at EOF.
+        let settings =
+            tiny_settings_bytes_with(Some(whisper_protobuf::protobuf::whisper::StreamingConfig {
+                drain_final_backlog: Some(true),
+                ..Default::default()
+            }));
+        let (in_hl, mut out_rx, join) = start_run_stream_with(Vec::new(), |_| {}, settings).await;
 
         // Send the clip at its native 22.05 kHz via the feed channel.
         in_hl
@@ -3651,5 +3715,72 @@ mod tests {
             let got_final = drain.await.expect("drain join");
             assert!(got_final, "iter {iter}: no is_final=true chunk emitted");
         }
+    }
+
+    /// Default policy (`drain_final_backlog=false`): a backlogged
+    /// chunk fed alongside `is_final=true` must NOT be drained before
+    /// `processor.finish()`. The final result's `current_offset`
+    /// therefore reflects only whatever the encoder had already
+    /// processed (≈ 0 s here since the inference task is given the
+    /// long chunk and EOF in the same wake), not the full 8 s of audio
+    /// the test fed. The complementary
+    /// `test_run_stream_long_chunk_split_into_encoder_windows` test
+    /// asserts the opposite under `drain_final_backlog=true`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn test_run_stream_eof_discards_backlog_by_default() {
+        let settings =
+            tiny_settings_bytes_with(Some(whisper_protobuf::protobuf::whisper::StreamingConfig {
+                max_pending_mb: Some(64),
+                ..Default::default()
+            }));
+        let (in_hl, mut out_rx, join) = start_run_stream_with(Vec::new(), |_| {}, settings).await;
+
+        // Pick `fed_sec` large enough that, under the drain policy, the
+        // encoder would advance to most of it; under the discard policy
+        // the final offset must stay well below half of it regardless
+        // of CPU speed or processor.min_chunk_sec changes.
+        let fed_sec = 8.0_f64;
+        let long = vec![0u8; (fed_sec * 16_000.0) as usize * 2];
+        in_hl
+            .send(streaming_arg_bytes(long, 16_000), true)
+            .await
+            .expect("feed final chunk");
+        let in_hl_kept_alive = in_hl;
+
+        let drain = tokio::spawn(async move {
+            let mut final_offset = None;
+            while let Some(bytes) = out_rx.recv().await {
+                if let Ok(r) = WhisperStreamingResult::decode(bytes.as_slice())
+                    && r.is_final
+                {
+                    final_offset = Some(r.current_offset);
+                }
+            }
+            final_offset
+        });
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), join)
+            .await
+            .expect("run_stream did not return within timeout — discard policy regression")
+            .expect("join")
+            .expect("run_stream Ok");
+        let _: HashMap<String, String> = result;
+        drop(in_hl_kept_alive);
+
+        let final_offset = drain
+            .await
+            .expect("drain join")
+            .expect("no is_final=true chunk emitted");
+        // Default policy discards the un-processed PCM, so the final
+        // offset stays well below the fed duration regardless of how
+        // fast the encoder happens to be on this host. Use a relative
+        // threshold so the test does not have to be re-tuned when
+        // processor.min_chunk_sec or CPU performance changes.
+        let threshold = fed_sec / 2.0;
+        assert!(
+            final_offset < threshold,
+            "default policy did not discard backlog: current_offset={final_offset:.2}s \
+             (expected < {threshold:.2} with drain_final_backlog=false, fed={fed_sec:.2}s)"
+        );
     }
 }
