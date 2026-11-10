@@ -20,6 +20,7 @@ clap = { workspace = true }
 command-utils = { workspace = true }
 dotenvy = { workspace = true }
 envy = { workspace = true }
+flate2 = { workspace = true }
 hf-hub = { workspace = true, features = ["tokio"] }
 hound = { workspace = true }
 num-traits = { workspace = true }

@@ -27,10 +27,14 @@ use serde::{Deserialize, Serialize};
 // use tokenizers::Tokenizer;
 
 pub mod audio;
+pub mod device;
 pub mod model;
 pub mod multilingual;
+pub mod quality;
+pub mod sampling;
 pub mod segment;
 pub mod streaming;
+pub mod timestamp_rules;
 pub mod token_utils;
 
 // Audio parameters.

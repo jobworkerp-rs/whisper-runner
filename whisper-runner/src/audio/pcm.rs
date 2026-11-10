@@ -155,9 +155,11 @@ fn convert_i16_to_f32(pcm_data: &[u8]) -> Result<Vec<f32>> {
     }
 
     let samples: Vec<f32> = pcm_data
-        .chunks_exact(2)
-        .map(|chunk| {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| {
+            let sample = i16::from_le_bytes(chunk);
             // Clamp needed because i16::MIN / i16::MAX slightly exceeds -1.0
             (sample as f32 / i16::MAX as f32).clamp(-1.0, 1.0)
         })
@@ -176,8 +178,10 @@ fn convert_f32_bytes(pcm_data: &[u8]) -> Result<Vec<f32>> {
     }
 
     let samples: Vec<f32> = pcm_data
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&chunk| f32::from_le_bytes(chunk))
         .collect();
 
     Ok(samples)

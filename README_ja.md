@@ -8,7 +8,7 @@
 
 - **15種類の Whisper モデル** — `tiny` から `large-v3` まで、蒸留モデルも対応
 - **3つの実行モード** — ファイル/URL入力、生PCM入力、リアルタイムストリーミング
-- **GPU アクセラレーション** — NVIDIA CUDA (cuDNN / Flash Attention) および Apple Metal
+- **GPU アクセラレーション** — NVIDIA CUDA および Apple Metal
 - **99言語**に対応、自動言語検出付き
 - **ストリーミング認識** — チャンキングとアライメントポリシーを設定可能なリアルタイム音声認識
 
@@ -37,10 +37,10 @@ git submodule update --init --recursive
 cargo build
 
 # Linux (CUDA サポート)
-cargo build --features cuda,cudnn,flash-attn
+cargo build --features cuda
 
 # リリースビルド (Linux/CUDA)
-cargo build --release --features cuda,cudnn,flash-attn
+cargo build --release --features cuda
 
 # macOS (Metal)
 cargo build --features metal
@@ -51,11 +51,8 @@ cargo build --features metal
 | フラグ | 説明 |
 |---|---|
 | `cuda` | NVIDIA CUDA サポート |
-| `cudnn` | cuDNN 最適化 (`cuda` と併用) |
-| `flash-attn` | Flash Attention 最適化 (CUDA のみ) |
 | `metal` | Apple Metal サポート (macOS) |
 | `accelerate` | Apple Accelerate framework (macOS CPU) |
-| `mkl` | Intel MKL サポート |
 
 ## 使い方
 
@@ -73,15 +70,15 @@ cargo build --features metal
 
 ```bash
 # 基本的な文字起こし
-cargo run --release --features cuda,cudnn,flash-attn --bin whisper-test -- \
+cargo run --release --features cuda --bin whisper-test -- \
     --input path/to/audio.mp3
 
 # タイムスタンプ付き翻訳
-cargo run --release --features cuda,cudnn,flash-attn --bin whisper-test -- \
-    --input audio.mp3 --task translate --timestamps true
+cargo run --release --features cuda --bin whisper-test -- \
+    --input audio.mp3 --task translate --timestamps
 
 # 言語を指定
-cargo run --release --features cuda,cudnn,flash-attn --bin whisper-test -- \
+cargo run --release --features cuda --bin whisper-test -- \
     --input audio.mp3 --language ja
 ```
 
@@ -124,10 +121,10 @@ cargo run --release --features cuda,cudnn,flash-attn --bin whisper-test -- \
 cargo test --release -- --test-threads=1
 
 # CUDA 使用
-cargo test --release --features cuda,cudnn,flash-attn -- --test-threads=1
+cargo test --release --features cuda -- --test-threads=1
 
 # 単一テスト実行
-cargo test --release --features cuda,cudnn,flash-attn test_name -- --test-threads=1
+cargo test --release --features cuda test_name -- --test-threads=1
 ```
 
 > **注意**: GPU メモリ競合を避けるため `--test-threads=1` が必須です。
@@ -148,7 +145,7 @@ whisper-plugin/
 
 1. `load()` — `WhisperSetting` (protobuf) でモデルをロード
 2. `run()` — 選択されたメソッドに応じて音声を受け取り
-3. 音声 → 16kHz にリサンプリング → Mel スペクトログラム → Whisper デコード → `WhisperResult` (テキストセグメント列)
+3. 音声 → 16kHz にリサンプリング → Mel スペクトログラム → Whisper デコード → `WhisperResult` (テキストセグメント列。`avg_logprob` / `no_speech_prob` を含み、不正な時刻タグを補正した近似時刻は `timestamp_adjusted` で示す)
 
 ## ライセンス
 

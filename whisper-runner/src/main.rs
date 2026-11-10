@@ -8,6 +8,7 @@ use whisper_lib::whisper::{Task, model::WhisperLoaderImpl};
 use whisper_protobuf::protobuf::whisper::whisper_result::WhisperSegment;
 use whisper_runner::{
     WhisperSegmentWriter,
+    result::segments_to_proto,
     runner::{WhisperParams, WhisperRunModel},
 };
 
@@ -101,14 +102,7 @@ fn decode_file(
 
     let segs = model.decode_file(path, params)?;
 
-    let res: Vec<WhisperSegment> = segs
-        .into_iter()
-        .map(|s| WhisperSegment {
-            start: s.start,
-            duration: s.duration,
-            text: s.dr.text,
-        })
-        .collect();
+    let res = segments_to_proto(segs)?;
 
     tracing::debug!("result:len={},  data={:?}", res.len(), res);
 

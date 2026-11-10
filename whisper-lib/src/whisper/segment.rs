@@ -3,7 +3,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DecodingResult {
     pub tokens: Vec<u32>,
     pub text: String,
@@ -14,11 +14,15 @@ pub struct DecodingResult {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Segment {
     pub start: f64,
     pub duration: f64,
     pub dr: DecodingResult,
+    /// True when start/duration were inferred or clamped because the decoded
+    /// timestamp tags were missing or non-monotonic.
+    #[serde(default)]
+    pub timestamp_adjusted: bool,
 }
 
 /// whisper v3 timestamp tag inserted into text
@@ -26,8 +30,6 @@ static SEG_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"<\|([\d\.]+)\|>").unwr
 
 // XXX vtt formating logic
 impl Segment {
-    /// consider next segment as same sentence if the gap is less than MERGE_NEXT_SECONDS
-    const MERGE_NEXT_SECONDS: f64 = 0.6;
     fn vtt_header() -> String {
         "WEBVTT\n\n".to_owned()
     }
@@ -38,80 +40,84 @@ impl Segment {
         }
         vtt
     }
-    pub fn has_timestamp_tokens(&self) -> bool {
-        SEG_REGEX.is_match(self.text())
-    }
-    pub fn divide_by_ts_str(&self) -> Vec<Segment> {
+    /// Splits a decoded window into segments using its timestamp tags.
+    ///
+    /// Tags are relative to the window start. Decoded tags are not guaranteed to
+    /// be well-formed, so times are clamped to stay monotonic (a segment never
+    /// starts before the previous one ends, and never ends before it starts),
+    /// and missing begin/end tags fall back to the previous end / window end.
+    /// Any such correction marks the segment `timestamp_adjusted` instead of
+    /// dropping its text.
+    pub fn divide_by_ts_str(self) -> Vec<Segment> {
         let divided =
             command_utils::text::SentenceSplitter::split_with_div_regex(&SEG_REGEX, self.text());
         if divided.len() == 1 {
-            vec![self.clone()]
-        } else {
-            let mut segments = vec![];
-            let mut start = self.start;
-            let mut text: Option<String> = None;
-            for txt in divided {
-                if let Some((_, [tsstr])) = SEG_REGEX
-                    .captures_iter(txt)
-                    .map(|c| c.extract())
-                    .collect::<Vec<(_, [&str; 1])>>()
-                    .first()
-                {
-                    // ts string part
-                    if let Ok(ts) = tsstr.parse::<f64>() {
-                        if let Some(t) = text {
-                            if ts + self.start < start {
-                                // invalid ts warning
-                                tracing::warn!(
-                                    "Invalid ts string value: {} in segment start={}",
-                                    txt,
-                                    self.start
-                                );
-                            }
-                            segments.push(Segment {
-                                start,
-                                duration: (ts + self.start - start),
-                                dr: DecodingResult {
-                                    tokens: vec![], // omit
-                                    text: t,
-                                    avg_logprob: self.dr.avg_logprob,
-                                    no_speech_prob: self.dr.no_speech_prob,
-                                    temperature: self.dr.temperature,
-                                    compression_ratio: self.dr.compression_ratio,
-                                },
-                            });
-                            text = None;
-                        } else {
-                            // begining tag
-                            start = self.start + ts;
-                        }
-                    } else {
-                        tracing::warn!("invalid ts string: {}, text: {}", tsstr, txt);
+            return vec![self];
+        }
+        let mut segments: Vec<Segment> = vec![];
+        let mut begin: Option<f64> = None;
+        let mut text: Option<String> = None;
+        for piece in divided {
+            match SEG_REGEX.captures(piece).map(|c| c[1].parse::<f64>()) {
+                Some(Ok(ts)) => {
+                    let ts = self.start + ts;
+                    match text.take() {
+                        Some(t) => segments.push(self.sub_segment(
+                            segments.last(),
+                            begin.take(),
+                            Some(ts),
+                            t,
+                        )),
+                        None => begin = Some(ts),
                     }
-                } else {
-                    // text part
-                    text = Some(txt.to_string());
                 }
+                Some(Err(_)) => tracing::warn!("invalid ts string: {}", piece),
+                None => text.get_or_insert_with(String::new).push_str(piece),
             }
-            segments // Return the segments vector
         }
-    }
-    pub fn divide_and_merge(&self, next: &Segment) -> Vec<Segment> {
-        // divide self and next segment and  merge if necessary, self.divided.last() and next.divided.first()
-        let mut segments = self.divide_by_ts_str();
-        let mut next_segments = next.divide_by_ts_str();
-        if let Some(last) = segments.last_mut()
-            && let Some(next_first) = next_segments.first_mut()
-            && (next_first.start - last.end()).abs() < Self::MERGE_NEXT_SECONDS
-        {
-            // TODO 2-pass decoding for better transcription? (divided phrase wav is not good for decoding)
-            last.dr.text = format!("{} {}", last.dr.text, next_first.dr.text);
-            last.duration += next_first.duration;
-            next_segments.remove(0);
+        if let Some(t) = text {
+            segments.push(self.sub_segment(segments.last(), begin, None, t));
         }
-        segments.append(&mut next_segments);
         segments
     }
+
+    /// Builds a segment of this window, clamping `begin`/`end` (absolute seconds)
+    /// so that it starts no earlier than `prev` ends and has non-negative duration.
+    fn sub_segment(
+        &self,
+        prev: Option<&Segment>,
+        begin: Option<f64>,
+        end: Option<f64>,
+        text: String,
+    ) -> Segment {
+        const LOG_TEXT_CHARS: usize = 100;
+        let floor = prev.map_or(self.start, Segment::end);
+        let start = begin.unwrap_or(floor).max(floor);
+        let raw_end = end.unwrap_or_else(|| self.end());
+        let end_time = raw_end.max(start);
+        let clamped = begin.is_some_and(|b| b != start) || raw_end != end_time;
+        if clamped {
+            tracing::warn!(
+                "non-monotonic timestamp tags clamped: begin={:?} end={:?} -> start={} end={}, text={:?}",
+                begin,
+                end,
+                start,
+                end_time,
+                text.chars().take(LOG_TEXT_CHARS).collect::<String>()
+            );
+        }
+        Segment {
+            start,
+            duration: end_time - start,
+            dr: DecodingResult {
+                tokens: vec![], // omit
+                text,
+                ..self.dr.clone()
+            },
+            timestamp_adjusted: clamped || begin.is_none() || end.is_none(),
+        }
+    }
+
     //extract floating number 3 chars as string from f64
     fn floating_num_str(num: f64) -> String {
         let mut num_str = format!("{:.03}", num);
@@ -186,205 +192,120 @@ mod test {
         assert_eq!(Segment::floating_num_str(0.00001), ".000");
     }
     #[test]
-    fn test_segment_divide_and_merge() {
-        let text = r#"<|7.54|> All the time.<|12.34|><|12.98|> Interviews.<|15.50|><|16.04|> I'm your host.<|17.74|><|19.46|> The idea<|24.38|><|24.38|>"#;
-        let segment = Segment {
-            start: 120.0,
-            duration: 30.0,
-            dr: DecodingResult {
-                tokens: vec![],
-                text: text.to_string(),
-                avg_logprob: 0.0,
-                no_speech_prob: 0.0,
-                temperature: 0.0,
-                compression_ratio: 0.0,
-            },
-        };
-        let next_text = r#"<|0.00|> Next time.<|12.34|><|28.34|>"#;
-        let next_segment = Segment {
-            start: 150.0,
-            duration: 30.0,
-            dr: DecodingResult {
-                tokens: vec![],
-                text: next_text.to_string(),
-                avg_logprob: 0.0,
-                no_speech_prob: 0.0,
-                temperature: 0.0,
-                compression_ratio: 0.0,
-            },
-        };
-        let expected = [
-            Segment {
-                start: 127.54,
-                duration: 4.80,
-                dr: DecodingResult {
-                    tokens: vec![],
-                    text: " All the time.".to_string(),
-                    avg_logprob: 0.0,
-                    no_speech_prob: 0.0,
-                    temperature: 0.0,
-                    compression_ratio: 0.0,
-                },
-            },
-            Segment {
-                start: 132.98,
-                duration: 2.52,
-                dr: DecodingResult {
-                    tokens: vec![],
-                    text: " Interviews.".to_string(),
-                    avg_logprob: 0.0,
-                    no_speech_prob: 0.0,
-                    temperature: 0.0,
-                    compression_ratio: 0.0,
-                },
-            },
-            Segment {
-                start: 136.04,
-                duration: 1.70,
-                dr: DecodingResult {
-                    tokens: vec![],
-                    text: " I'm your host.".to_string(),
-                    avg_logprob: 0.0,
-                    no_speech_prob: 0.0,
-                    temperature: 0.0,
-                    compression_ratio: 0.0,
-                },
-            },
-            Segment {
-                start: 139.46,
-                duration: 4.92,
-                dr: DecodingResult {
-                    tokens: vec![],
-                    text: " The idea".to_string(),
-                    avg_logprob: 0.0,
-                    no_speech_prob: 0.0,
-                    temperature: 0.0,
-                    compression_ratio: 0.0,
-                },
-            },
-            Segment {
-                start: 150.0,
-                duration: 12.34,
-                dr: DecodingResult {
-                    tokens: vec![],
-                    text: " Next time.".to_string(),
-                    avg_logprob: 0.0,
-                    no_speech_prob: 0.0,
-                    temperature: 0.0,
-                    compression_ratio: 0.0,
-                },
-            },
-        ];
-        assert!(
-            segment
-                .divide_and_merge(&next_segment)
-                .iter()
-                .zip(expected.iter())
-                .all(|(a, b)| {
-                    let test = (a.start - b.start).abs() < 0.00000001 // avoid rounding error
-                    && (a.duration - b.duration).abs() < 0.00000001
-                    && a.text() == b.text();
-                    if !test {
-                        panic!("== segment: {:?}, expected: {:?}", a, b);
-                    }
-                    test
-                })
+    fn test_segment_divide_consecutive_windows() {
+        let first = window(
+            120.0,
+            30.0,
+            "<|7.54|> All the time.<|12.34|><|12.98|> Interviews.<|15.50|><|16.04|> I'm your host.<|17.74|><|19.46|> The idea<|24.38|><|24.38|>",
         );
+        let next = window(150.0, 30.0, "<|0.00|> Next time.<|12.34|><|28.34|>");
+        let segs = [first.divide_by_ts_str(), next.divide_by_ts_str()].concat();
+        let expected = [
+            (127.54, 4.80, " All the time."),
+            (132.98, 2.52, " Interviews."),
+            (136.04, 1.70, " I'm your host."),
+            (139.46, 4.92, " The idea"),
+            (150.0, 12.34, " Next time."),
+        ];
+        assert_eq!(segs.len(), expected.len(), "{segs:?}");
+        for (seg, (start, duration, text)) in segs.iter().zip(expected) {
+            assert_seg(seg, start, duration, text, false);
+        }
+    }
 
-        // single ts only text segment
-        let ts_text = r#""#;
-        let segment = Segment {
-            start: 120.0,
-            duration: 30.0,
+    fn window(start: f64, duration: f64, text: &str) -> Segment {
+        Segment {
+            start,
+            duration,
             dr: DecodingResult {
-                tokens: vec![],
-                text: ts_text.to_string(),
-                avg_logprob: 0.0,
-                no_speech_prob: 0.0,
-                temperature: 0.0,
-                compression_ratio: 0.0,
+                text: text.to_string(),
+                avg_logprob: -0.5,
+                no_speech_prob: 0.1,
+                ..Default::default()
             },
-        };
-        let expected = [Segment {
-            start: 150.0,
-            duration: 12.34,
-            dr: DecodingResult {
-                tokens: vec![],
-                text: " Next time.".to_string(),
-                avg_logprob: 0.0,
-                no_speech_prob: 0.0,
-                temperature: 0.0,
-                compression_ratio: 0.0,
-            },
-        }];
+            timestamp_adjusted: false,
+        }
+    }
+
+    fn assert_seg(seg: &Segment, start: f64, duration: f64, text: &str, adjusted: bool) {
         assert!(
-            segment
-                .divide_and_merge(&next_segment)
-                .iter()
-                .zip(expected.iter())
-                .all(|(a, b)| {
-                    let test = (a.start - b.start).abs() < 0.00000001
-                        && (a.duration - b.duration).abs() < 0.00000001
-                        && a.text() == b.text();
-                    if !test {
-                        panic!("== segment: {:?}, expected: {:?}", a, b);
-                    }
-                    test
-                })
+            (seg.start - start).abs() < 1e-9
+                && (seg.duration - duration).abs() < 1e-9
+                && seg.text() == text
+                && seg.timestamp_adjusted == adjusted,
+            "segment: {seg:?}, expected: start={start} duration={duration} text={text:?} adjusted={adjusted}"
         );
     }
-    #[test]
-    fn test_segment_divide_and_merge_merge() {
-        // merge text segment
-        let txt = "hogefugaaa.";
-        let ts_text = format!("<|20.00|>{txt}<|29.80|>");
-        let segment = Segment {
-            start: 120.0,
-            duration: 30.0,
-            dr: DecodingResult {
-                tokens: vec![],
-                text: ts_text,
-                avg_logprob: 0.0,
-                no_speech_prob: 0.0,
-                temperature: 0.0,
-                compression_ratio: 0.0,
-            },
-        };
-        let next_text = r#"<|0.00|> Next time.<|12.34|><|28.34|>"#;
-        let next_segment = Segment {
-            start: 150.0,
-            duration: 30.0,
-            dr: DecodingResult {
-                tokens: vec![],
-                text: next_text.to_string(),
-                avg_logprob: 0.0,
-                no_speech_prob: 0.0,
-                temperature: 0.0,
-                compression_ratio: 0.0,
-            },
-        };
 
-        let expected = [Segment {
-            start: 140.0,
-            duration: 9.80 + 12.34,
-            dr: DecodingResult {
-                tokens: vec![],
-                text: format!("{txt}  Next time."),
-                avg_logprob: 0.0,
-                no_speech_prob: 0.0,
-                temperature: 0.0,
-                compression_ratio: 0.0,
-            },
-        }];
-        let res = segment.divide_and_merge(&next_segment);
-        assert!(res.iter().zip(expected.iter()).all(|(a, b)| {
-            let test = (a.start - b.start).abs() < 0.00000001
-                && (a.duration - b.duration).abs() < 0.00000001
-                && a.text() == b.text();
-            if !test {
-                panic!("== segment: {:?}, expected: {:?}", a, b);
+    #[test]
+    fn test_divide_well_formed_tags_not_adjusted() {
+        let segs = window(120.0, 30.0, "<|0.00|> a<|1.50|><|2.00|> b<|3.00|>").divide_by_ts_str();
+        assert_eq!(segs.len(), 2);
+        assert_seg(&segs[0], 120.0, 1.5, " a", false);
+        assert_seg(&segs[1], 122.0, 1.0, " b", false);
+        assert_eq!(segs[0].dr.avg_logprob, -0.5);
+        assert_eq!(segs[0].dr.no_speech_prob, 0.1);
+    }
+
+    #[test]
+    fn test_divide_reversed_tags_clamped_monotonic_and_text_kept() {
+        // Tag sequence observed in production: end tag before its begin tag,
+        // then a begin tag before the previous segment's start.
+        let segs = window(0.0, 20.0, "<|0.34|>A<|0.22|><|0.30|>B<|1.00|>").divide_by_ts_str();
+        assert_eq!(segs.len(), 2);
+        assert_seg(&segs[0], 0.34, 0.0, "A", true);
+        assert_seg(&segs[1], 0.34, 0.66, "B", true);
+    }
+
+    #[test]
+    fn test_divide_trailing_text_without_end_tag_kept_until_window_end() {
+        let segs = window(120.0, 30.0, "<|0.00|> foo<|5.00|><|5.00|> bar").divide_by_ts_str();
+        assert_eq!(segs.len(), 2);
+        assert_seg(&segs[0], 120.0, 5.0, " foo", false);
+        assert_seg(&segs[1], 125.0, 25.0, " bar", true);
+    }
+
+    #[test]
+    fn test_divide_leading_text_without_begin_tag_starts_at_window_start() {
+        let segs = window(120.0, 30.0, " foo<|2.00|>").divide_by_ts_str();
+        assert_eq!(segs.len(), 1);
+        assert_seg(&segs[0], 120.0, 2.0, " foo", true);
+    }
+
+    #[test]
+    fn test_divide_without_tags_returns_window_as_is() {
+        let segs = window(30.0, 30.0, " plain text").divide_by_ts_str();
+        assert_eq!(segs.len(), 1);
+        assert_seg(&segs[0], 30.0, 30.0, " plain text", false);
+    }
+
+    #[test]
+    fn test_divide_never_yields_negative_or_backward_times() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        for _ in 0..1000 {
+            let mut text = String::new();
+            for i in 0..rng.random_range(1..12) {
+                if rng.random_bool(0.6) {
+                    text.push_str(&format!(
+                        "<|{:.2}|>",
+                        rng.random_range(0..1500) as f64 * 0.02
+                    ));
+                } else {
+                    text.push_str(&format!(" t{i}"));
+                }
             }
-            test
-        }));
+            let segs = window(60.0, 30.0, &text).divide_by_ts_str();
+            let mut cursor = 60.0;
+            for seg in &segs {
+                assert!(
+                    seg.start.is_finite() && seg.duration.is_finite(),
+                    "{text}: {seg:?}"
+                );
+                assert!(seg.duration >= 0.0, "{text}: {seg:?}");
+                assert!(seg.start >= cursor, "{text}: {seg:?}");
+                cursor = seg.end();
+            }
+        }
     }
 }

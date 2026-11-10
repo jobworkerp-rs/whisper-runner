@@ -11,6 +11,8 @@ use candle_transformers::models::whisper::{HOP_LENGTH, SAMPLE_RATE};
 use candle_wrapper::models::token_id;
 use tokenizers::Tokenizer;
 
+use crate::whisper::device::bind_device_to_current_thread;
+
 use super::align_att::AlignAttPolicy;
 use super::alignment_heads::{
     alignment_layer_indices, fallback_alignment_heads, get_alignment_heads,
@@ -18,6 +20,7 @@ use super::alignment_heads::{
 use super::audio_buffer::StreamingAudioBuffer;
 use super::hypothesis_buffer::{HypothesisBuffer, StreamingToken};
 use super::local_agreement::LocalAgreementPolicy;
+use super::segment_decoder::SegmentDecoder;
 use super::{StreamingOutput, StreamingPolicy, StreamingSegment, WhisperModelForStreaming};
 use crate::whisper::Task;
 use crate::whisper::multilingual::detect_language_with_model;
@@ -102,6 +105,18 @@ pub struct StreamingProcessor {
 
     // Counts down after buffer trim to enable aggressive overlap detection for several rounds
     post_trim_guard_rounds: u32,
+
+    segment_decoder: SegmentDecoder,
+}
+
+impl Drop for StreamingProcessor {
+    fn drop(&mut self) {
+        // `suppress_tokens` lives on the device; a session may end on a
+        // thread that never bound the CUDA context.
+        if let Err(e) = bind_device_to_current_thread(&self.device) {
+            tracing::warn!("failed to bind CUDA context before dropping streaming processor: {e}");
+        }
+    }
 }
 
 impl StreamingProcessor {
@@ -209,6 +224,7 @@ impl StreamingProcessor {
             max_context_tokens,
             last_commit_time: 0.0,
             post_trim_guard_rounds: 0,
+            segment_decoder: SegmentDecoder::default(),
         })
     }
 
@@ -461,43 +477,8 @@ impl StreamingProcessor {
             self.hypothesis_buffer.flush()
         };
 
-        // Guard against post-trim duplicate commits: if the decoder re-produces
-        // text that overlaps with already-committed tokens, strip the overlap.
-        let new_committed = self.strip_committed_overlap(new_committed);
-
-        // Aggressive guard for several rounds after buffer trim
-        let new_committed = if self.post_trim_guard_rounds > 0 && !new_committed.is_empty() {
-            let result = self.strip_post_trim_overlap(new_committed);
-            self.post_trim_guard_rounds -= 1;
-            result
-        } else {
-            new_committed
-        };
-
-        // Accumulate committed tokens externally (Python's self.committed.extend)
-        self.committed.extend(new_committed.clone());
-        self.trim_old_committed();
-
-        let mut new_segments = if !new_committed.is_empty() {
-            let ids: Vec<u32> = new_committed.iter().map(|t| t.token_id).collect();
-            let text = self.tokenizer.decode(&ids, true).unwrap_or_default();
-            let text = text.replace('\u{FFFD}', "");
-
-            if !text.is_empty() {
-                let seg_start = new_committed.first().map(|t| t.start).unwrap_or(0.0);
-                let seg_end = new_committed.last().map(|t| t.end).unwrap_or(seg_start);
-                let segment = StreamingSegment {
-                    start: seg_start,
-                    duration: seg_end - seg_start,
-                    text,
-                };
-                vec![segment]
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
+        let mut new_segments = Vec::new();
+        let has_new_commit = self.emit_committed(new_committed, true, &mut new_segments);
 
         // Get tentative text
         let tentative = self.hypothesis_buffer.get_tentative();
@@ -510,7 +491,7 @@ impl StreamingProcessor {
         let current_offset = self.current_time_offset();
 
         // Stalling detection: if no committed tokens for too long, reset
-        if !new_committed.is_empty() {
+        if has_new_commit {
             self.last_commit_time = current_offset;
         } else if self.last_commit_time > 0.0
             && current_offset - self.last_commit_time > self.config.buffer_trimming_sec
@@ -520,21 +501,10 @@ impl StreamingProcessor {
                 current_offset - self.last_commit_time,
             );
             // Rescue tentative tokens before reset
+            // The reset below discards the audio a split character could
+            // continue into, so nothing may be held back here.
             let stall_rescued = self.hypothesis_buffer.flush_all();
-            if !stall_rescued.is_empty() {
-                self.committed.extend(stall_rescued.clone());
-                let ids: Vec<u32> = stall_rescued.iter().map(|t| t.token_id).collect();
-                let text = self.tokenizer.decode(&ids, true).unwrap_or_default();
-                if !text.is_empty() {
-                    let seg_start = stall_rescued.first().map(|t| t.start).unwrap_or(0.0);
-                    let seg_end = stall_rescued.last().map(|t| t.end).unwrap_or(seg_start);
-                    new_segments.push(StreamingSegment {
-                        start: seg_start,
-                        duration: seg_end - seg_start,
-                        text,
-                    });
-                }
-            }
+            self.emit_committed(stall_rescued, false, &mut new_segments);
             self.audio_buffer.trim_before(current_offset);
             self.hypothesis_buffer.reset_with_time(current_offset);
             if let Some(ref mut policy) = self.policy {
@@ -569,24 +539,10 @@ impl StreamingProcessor {
         // Flush any remaining samples from the resampler
         self.audio_buffer.flush_resampler()?;
 
-        let mut final_segments = Vec::new();
-
         // Flush all remaining tokens from hypothesis buffer
         let remaining = self.hypothesis_buffer.flush_all();
-        self.committed.extend(remaining.clone());
-
-        if !remaining.is_empty() {
-            let ids: Vec<u32> = remaining.iter().map(|t| t.token_id).collect();
-            let text = self.tokenizer.decode(&ids, true).unwrap_or_default();
-            let seg_start = remaining.first().map(|t| t.start).unwrap_or(0.0);
-            let seg_end = remaining.last().map(|t| t.end).unwrap_or(seg_start);
-            let segment = StreamingSegment {
-                start: seg_start,
-                duration: seg_end - seg_start,
-                text,
-            };
-            final_segments.push(segment);
-        }
+        let mut final_segments = Vec::new();
+        self.emit_committed(remaining, false, &mut final_segments);
 
         let current_offset = self.current_time_offset();
 
@@ -610,6 +566,7 @@ impl StreamingProcessor {
         self.language_token = None;
         self.last_commit_time = 0.0;
         self.post_trim_guard_rounds = 0;
+        self.segment_decoder.clear();
         Ok(())
     }
 
@@ -628,6 +585,7 @@ impl StreamingProcessor {
         self.context_tokens.clear();
         self.last_commit_time = 0.0;
         self.post_trim_guard_rounds = 0;
+        self.segment_decoder.clear();
         Ok(())
     }
 
@@ -918,100 +876,122 @@ impl StreamingProcessor {
         Ok(Vec::new())
     }
 
-    /// Strip overlap between already-committed tokens and newly committed tokens.
-    /// After audio trim the decoder may re-produce text identical to what was
-    /// already committed; this catches any overlap that hypothesis_buffer's
-    /// n-gram dedup missed by comparing text at the processor level.
-    fn strip_committed_overlap(&self, new_committed: Vec<StreamingToken>) -> Vec<StreamingToken> {
-        strip_committed_overlap_impl(&self.committed, new_committed)
+    /// Single path for turning newly committed tokens into confirmed
+    /// segments, so that every emitter (regular commit, stall rescue,
+    /// finish) gets the same overlap removal and U+FFFD handling.
+    /// `hold_incomplete` keeps a trailing split character for the next call;
+    /// pass false when no continuation can follow. Returns whether any token
+    /// survived overlap removal.
+    fn emit_committed(
+        &mut self,
+        tokens: Vec<StreamingToken>,
+        hold_incomplete: bool,
+        out: &mut Vec<StreamingSegment>,
+    ) -> bool {
+        let tokens =
+            dedup_against_committed_impl(&self.committed, &mut self.post_trim_guard_rounds, tokens);
+        let has_tokens = !tokens.is_empty();
+        // Accumulate committed tokens externally (Python's self.committed.extend)
+        self.committed.extend_from_slice(&tokens);
+        self.trim_old_committed();
+
+        let decode = |ids: &[u32]| self.tokenizer.decode(ids, true).unwrap_or_default();
+        let segment = if hold_incomplete {
+            self.segment_decoder.commit(tokens, decode)
+        } else {
+            self.segment_decoder.commit_final(tokens, decode)
+        };
+        out.extend(segment);
+        has_tokens
     }
 
-    /// Aggressive overlap detection used only immediately after buffer trim.
-    /// Checks if committed tail text is a prefix of (or contained in) the new committed text.
-    fn strip_post_trim_overlap(&self, new_committed: Vec<StreamingToken>) -> Vec<StreamingToken> {
-        if new_committed.is_empty() || self.committed.is_empty() {
-            return new_committed;
+    fn mechanical_trim_point(&self) -> f64 {
+        let keep = match self.config.buffer_trimming_mode {
+            BufferTrimmingMode::Segment => self.config.min_chunk_sec,
+            BufferTrimmingMode::Sentence => self.config.min_chunk_sec * 2.0,
+        };
+        self.current_time_offset() - keep
+    }
+}
+
+/// Remove tokens in `new_committed` that re-state already committed text.
+/// Every path that emits confirmed segments must go through this so that
+/// re-decoded audio (after trim or stall) is not reported twice.
+fn dedup_against_committed_impl(
+    committed: &[StreamingToken],
+    post_trim_guard_rounds: &mut u32,
+    new_committed: Vec<StreamingToken>,
+) -> Vec<StreamingToken> {
+    let new_committed = strip_committed_overlap_impl(committed, new_committed);
+    if *post_trim_guard_rounds > 0 && !new_committed.is_empty() {
+        *post_trim_guard_rounds -= 1;
+        strip_post_trim_overlap_impl(committed, new_committed)
+    } else {
+        new_committed
+    }
+}
+
+/// Aggressive overlap detection used only immediately after buffer trim.
+/// Checks if committed tail text is a prefix of (or contained in) the new committed text.
+fn strip_post_trim_overlap_impl(
+    committed: &[StreamingToken],
+    new_committed: Vec<StreamingToken>,
+) -> Vec<StreamingToken> {
+    if new_committed.is_empty() || committed.is_empty() {
+        return new_committed;
+    }
+
+    let tail_count = committed.len().min(20);
+    let committed_tail_text: String = committed[committed.len() - tail_count..]
+        .iter()
+        .map(|t| t.text.replace('\u{FFFD}', ""))
+        .collect();
+
+    let head_count = new_committed.len().min(30);
+    let new_text: String = new_committed[..head_count]
+        .iter()
+        .map(|t| t.text.replace('\u{FFFD}', ""))
+        .collect();
+
+    if committed_tail_text.is_empty() || new_text.is_empty() {
+        return new_committed;
+    }
+
+    // Check if committed tail text appears as a prefix of new text
+    if !new_text.starts_with(&committed_tail_text) {
+        // Also check if a substantial suffix of committed_tail is a prefix of new_text.
+        // Lower threshold than general containment since this runs only after trim.
+        let committed_chars: Vec<char> = committed_tail_text.chars().collect();
+        const MIN_OVERLAP: usize = 3;
+        let mut best_suffix_len = 0usize;
+        for start in 0..committed_chars.len().saturating_sub(MIN_OVERLAP) {
+            let suffix: String = committed_chars[start..].iter().collect();
+            if new_text.starts_with(&suffix) && suffix.chars().count() >= MIN_OVERLAP {
+                best_suffix_len = suffix.chars().count();
+                break;
+            }
         }
 
-        let tail_count = self.committed.len().min(20);
-        let committed_tail_text: String = self.committed[self.committed.len() - tail_count..]
-            .iter()
-            .map(|t| t.text.replace('\u{FFFD}', ""))
-            .collect();
-
-        let head_count = new_committed.len().min(30);
-        let new_text: String = new_committed[..head_count]
-            .iter()
-            .map(|t| t.text.replace('\u{FFFD}', ""))
-            .collect();
-
-        if committed_tail_text.is_empty() || new_text.is_empty() {
-            return new_committed;
-        }
-
-        // Check if committed tail text appears as a prefix of new text
-        if !new_text.starts_with(&committed_tail_text) {
-            // Also check if a substantial suffix of committed_tail is a prefix of new_text.
-            // Lower threshold than general containment since this runs only after trim.
-            let committed_chars: Vec<char> = committed_tail_text.chars().collect();
-            const MIN_OVERLAP: usize = 3;
-            let mut best_suffix_len = 0usize;
-            for start in 0..committed_chars.len().saturating_sub(MIN_OVERLAP) {
-                let suffix: String = committed_chars[start..].iter().collect();
-                if new_text.starts_with(&suffix) && suffix.chars().count() >= MIN_OVERLAP {
-                    best_suffix_len = suffix.chars().count();
-                    break;
-                }
-            }
-
-            if best_suffix_len == 0 {
-                // Reverse check: if entire new_text is contained in committed_tail_text,
-                // all new tokens are duplicates (post-trim re-decode of already committed text)
-                if new_text.chars().count() >= MIN_OVERLAP
-                    && committed_tail_text.contains(&new_text)
-                {
-                    tracing::debug!(
-                        "strip_post_trim_overlap: removing all {} tokens (new_text contained in committed)",
-                        new_committed.len(),
-                    );
-                    return Vec::new();
-                }
-                return new_committed;
-            }
-
-            // Count tokens to strip
-            let mut chars_covered = 0usize;
-            let mut tokens_to_strip = 0usize;
-            for token in new_committed.iter().take(head_count) {
-                let token_text = token.text.replace('\u{FFFD}', "");
-                let token_chars = token_text.chars().count();
-                if chars_covered + token_chars <= best_suffix_len {
-                    chars_covered += token_chars;
-                    tokens_to_strip += 1;
-                } else {
-                    break;
-                }
-            }
-
-            if tokens_to_strip > 0 {
+        if best_suffix_len == 0 {
+            // Reverse check: if entire new_text is contained in committed_tail_text,
+            // all new tokens are duplicates (post-trim re-decode of already committed text)
+            if new_text.chars().count() >= MIN_OVERLAP && committed_tail_text.contains(&new_text) {
                 tracing::debug!(
-                    "strip_post_trim_overlap: removing {} tokens (suffix-prefix, {} chars)",
-                    tokens_to_strip,
-                    best_suffix_len,
+                    "strip_post_trim_overlap: removing all {} tokens (new_text contained in committed)",
+                    new_committed.len(),
                 );
-                return new_committed[tokens_to_strip..].to_vec();
+                return Vec::new();
             }
             return new_committed;
         }
 
-        // committed tail is a full prefix of new text
-        let overlap_chars = committed_tail_text.chars().count();
+        // Count tokens to strip
         let mut chars_covered = 0usize;
         let mut tokens_to_strip = 0usize;
         for token in new_committed.iter().take(head_count) {
             let token_text = token.text.replace('\u{FFFD}', "");
             let token_chars = token_text.chars().count();
-            if chars_covered + token_chars <= overlap_chars {
+            if chars_covered + token_chars <= best_suffix_len {
                 chars_covered += token_chars;
                 tokens_to_strip += 1;
             } else {
@@ -1021,22 +1001,39 @@ impl StreamingProcessor {
 
         if tokens_to_strip > 0 {
             tracing::debug!(
-                "strip_post_trim_overlap: removing {} tokens (full prefix, {} chars)",
+                "strip_post_trim_overlap: removing {} tokens (suffix-prefix, {} chars)",
                 tokens_to_strip,
-                overlap_chars,
+                best_suffix_len,
             );
-            new_committed[tokens_to_strip..].to_vec()
+            return new_committed[tokens_to_strip..].to_vec();
+        }
+        return new_committed;
+    }
+
+    // committed tail is a full prefix of new text
+    let overlap_chars = committed_tail_text.chars().count();
+    let mut chars_covered = 0usize;
+    let mut tokens_to_strip = 0usize;
+    for token in new_committed.iter().take(head_count) {
+        let token_text = token.text.replace('\u{FFFD}', "");
+        let token_chars = token_text.chars().count();
+        if chars_covered + token_chars <= overlap_chars {
+            chars_covered += token_chars;
+            tokens_to_strip += 1;
         } else {
-            new_committed
+            break;
         }
     }
 
-    fn mechanical_trim_point(&self) -> f64 {
-        let keep = match self.config.buffer_trimming_mode {
-            BufferTrimmingMode::Segment => self.config.min_chunk_sec,
-            BufferTrimmingMode::Sentence => self.config.min_chunk_sec * 2.0,
-        };
-        self.current_time_offset() - keep
+    if tokens_to_strip > 0 {
+        tracing::debug!(
+            "strip_post_trim_overlap: removing {} tokens (full prefix, {} chars)",
+            tokens_to_strip,
+            overlap_chars,
+        );
+        new_committed[tokens_to_strip..].to_vec()
+    } else {
+        new_committed
     }
 }
 
@@ -1879,5 +1876,77 @@ mod tests {
             "new content should be preserved: {}",
             all_text
         );
+    }
+
+    // "途" split across tokens; a stall rescue re-produces the
+    // committed tail starting from the continuation token.
+    fn issue16_committed() -> Vec<StreamingToken> {
+        vec![
+            tok(1, "\u{FFFD}"),
+            tok(2, "\u{FFFD}中"),
+            tok(3, "経過"),
+            tok(4, "は"),
+            tok(5, "判断"),
+        ]
+    }
+
+    #[test]
+    fn test_dedup_strips_stall_rescue_overlap() {
+        let rescued = vec![
+            tok(2, "\u{FFFD}中"),
+            tok(3, "経過"),
+            tok(4, "は"),
+            tok(5, "判断"),
+            tok(6, "できない"),
+        ];
+        let mut rounds = 0;
+        let result = dedup_against_committed_impl(&issue16_committed(), &mut rounds, rescued);
+        let ids: Vec<u32> = result.iter().map(|t| t.token_id).collect();
+        assert_eq!(ids, vec![6]);
+    }
+
+    #[test]
+    fn test_dedup_applies_post_trim_guard_and_counts_down() {
+        let committed = vec![tok(1, "今日は"), tok(2, "晴れ")];
+        // Token boundaries differ from committed, so only the text-level
+        // post-trim guard catches the overlap.
+        let new_committed = vec![tok(10, "今日"), tok(11, "は晴れ"), tok(12, "です")];
+        let mut rounds = 2;
+        let result = dedup_against_committed_impl(&committed, &mut rounds, new_committed);
+        let ids: Vec<u32> = result.iter().map(|t| t.token_id).collect();
+        assert_eq!(ids, vec![12]);
+        assert_eq!(rounds, 1);
+    }
+
+    #[test]
+    fn test_dedup_guard_not_consumed_by_empty_input() {
+        let mut rounds = 2;
+        let result = dedup_against_committed_impl(&issue16_committed(), &mut rounds, vec![]);
+        assert!(result.is_empty());
+        assert_eq!(rounds, 2);
+    }
+
+    #[test]
+    fn test_dedup_passes_through_without_overlap() {
+        let mut rounds = 0;
+        let new_committed = vec![tok(6, "できない"), tok(7, "よね")];
+        let result = dedup_against_committed_impl(&issue16_committed(), &mut rounds, new_committed);
+        assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn test_strip_post_trim_overlap_suffix_prefix() {
+        let committed = vec![tok(1, "これは"), tok(2, "テストです")];
+        let new_committed = vec![tok(10, "テスト"), tok(11, "です"), tok(12, "次へ")];
+        let result = strip_post_trim_overlap_impl(&committed, new_committed);
+        let ids: Vec<u32> = result.iter().map(|t| t.token_id).collect();
+        assert_eq!(ids, vec![12]);
+    }
+
+    #[test]
+    fn test_strip_post_trim_overlap_all_contained() {
+        let committed = vec![tok(1, "これは"), tok(2, "テストです")];
+        let new_committed = vec![tok(10, "はテス")];
+        assert!(strip_post_trim_overlap_impl(&committed, new_committed).is_empty());
     }
 }

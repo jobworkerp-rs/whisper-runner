@@ -41,6 +41,22 @@ struct Args {
     channel: Option<String>,
 }
 
+fn vram_used() -> String {
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    out.lines()
+        .find(|l| l.starts_with(&format!("{pid},")))
+        .map(|l| format!("{}MiB", l.split(", ").nth(1).unwrap_or("?")))
+        .unwrap_or_else(|| "0MiB".into())
+}
+
 fn f32_to_i16_bytes(samples: &[f32]) -> Vec<u8> {
     samples
         .iter()
@@ -151,7 +167,7 @@ fn main() -> Result<()> {
 
 fn run_local_mode(args: &Args) -> Result<()> {
     use jobworkerp_plugin_abi::OutputSink;
-    use jobworkerp_plugin_abi::v2::{HighLevelSink, PluginV2};
+    use jobworkerp_plugin_abi::v2::{HighLevelSink, HighLevelSinkWithFinal, PluginV2};
     use whisper_runner::WhisperRunnerPlugin;
 
     eprintln!("--- Streaming Whisper Test (Local, V2 API) ---");
@@ -162,142 +178,173 @@ fn run_local_mode(args: &Args) -> Result<()> {
     let driver_rt = tokio::runtime::Runtime::new()?;
     driver_rt.block_on(async move {
         // 1. Initialize plugin from environment variables.
-        let mut plugin = WhisperRunnerPlugin::new_by_env()?;
+        let plugin =
+            std::sync::Arc::new(tokio::sync::Mutex::new(WhisperRunnerPlugin::new_by_env()?));
         eprintln!("Plugin initialized.");
+        let sessions: usize = std::env::var("REPRO_SESSIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let max_chunks: u64 = std::env::var("REPRO_MAX_CHUNKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(u64::MAX);
+        let recreate = std::env::var("REPRO_RECREATE").is_ok();
+        let mut plugin = plugin;
+        for session in 0..sessions {
+            if recreate && session > 0 {
+                drop(plugin);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                eprintln!("=== plugin dropped; vram={}", vram_used());
+                plugin = std::sync::Arc::new(tokio::sync::Mutex::new(
+                    WhisperRunnerPlugin::new_by_env()?,
+                ));
+            }
+            eprintln!("=== session {session} start; vram={}", vram_used());
 
-        // 2. Open audio file.
-        let mut audio_dec = AudioNormalizedDecoder::new(args.input.clone(), args.chunk_sec, 0)?;
+            // 2. Open audio file.
+            let mut audio_dec = AudioNormalizedDecoder::new(args.input.clone(), args.chunk_sec, 0)?;
 
-        // 3. Read first buffer to get spec.
-        let first_buf = audio_dec
-            .decode_buffered_fill_next(None)?
-            .ok_or_else(|| anyhow!("empty audio file"))?;
-        let source_rate = first_buf.spec().rate;
-        let first_pcm: Vec<f32> = first_buf.chan(0).to_vec();
+            // 3. Read first buffer to get spec.
+            let first_buf = audio_dec
+                .decode_buffered_fill_next(None)?
+                .ok_or_else(|| anyhow!("empty audio file"))?;
+            let source_rate = first_buf.spec().rate;
+            let first_pcm: Vec<f32> = first_buf.chan(0).to_vec();
 
-        let audio_duration = audio_dec
-            .total_frames
-            .map(|f| f as f64 / source_rate as f64)
-            .unwrap_or(0.0);
-        eprintln!(
-            "Audio: rate={}Hz, duration={:.1}s",
-            source_rate, audio_duration
-        );
+            let audio_duration = audio_dec
+                .total_frames
+                .map(|f| f as f64 / source_rate as f64)
+                .unwrap_or(0.0);
+            eprintln!(
+                "Audio: rate={}Hz, duration={:.1}s",
+                source_rate, audio_duration
+            );
 
-        // 4. Resample first chunk if needed.
-        let mut resampler = if source_rate != WHISPER_SAMPLE_RATE {
-            Some(StreamingResampler::new(source_rate, WHISPER_SAMPLE_RATE)?)
-        } else {
-            None
-        };
-        let first_resampled = if let Some(ref mut r) = resampler {
-            r.process_chunk(&first_pcm)?
-        } else {
-            first_pcm
-        };
+            // 4. Resample first chunk if needed.
+            let mut resampler = if source_rate != WHISPER_SAMPLE_RATE {
+                Some(StreamingResampler::new(source_rate, WHISPER_SAMPLE_RATE)?)
+            } else {
+                None
+            };
+            let first_resampled = if let Some(ref mut r) = resampler {
+                r.process_chunk(&first_pcm)?
+            } else {
+                first_pcm
+            };
 
-        // 5. Setup V2 client-stream input sink. The plugin keeps the
-        //    Receiver internally; we get the Sender wrapped in OutputSink.
-        let in_sink = plugin
-            .setup_client_stream_channel(Some("run_streaming"))
-            .await
-            .ok_or_else(|| anyhow!("setup_client_stream_channel returned None"))?;
-        let in_hl = HighLevelSink::from_ffi(in_sink);
-
-        // 6. Setup V2 output sink: an mpsc channel whose receiver we own,
-        //    wrapped into a HighLevelSink for the plugin's run_stream to
-        //    push results into.
-        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
-        let out_sink = HighLevelSink::from_ffi(OutputSink::from_sender(out_tx));
-
-        // 7. Encode initial request and pass it via run_stream `args`
-        //    (V2 contract: the initial request travels through `args`; the
-        //    client-stream channel carries only subsequent feed chunks).
-        let lang = parse_language(&args.language);
-        let initial_arg = build_streaming_arg(f32_to_i16_bytes(&first_resampled), lang);
-        let initial_buf = initial_arg.encode_to_vec();
-
-        let run_handle = tokio::spawn(async move {
-            plugin
-                .run_stream(
-                    initial_buf,
-                    HashMap::new(),
-                    Some("run_streaming".to_string()),
-                    out_sink,
-                )
+            // 5. Setup V2 client-stream input sink. The plugin keeps the
+            //    Receiver internally; we get the Sender wrapped in OutputSink.
+            let in_sink = plugin
+                .lock()
                 .await
-        });
-        eprintln!("Stream started.");
+                .setup_client_stream_channel_v2(Some("run_streaming"))
+                .await
+                .ok_or_else(|| anyhow!("setup_client_stream_channel returned None"))?;
+            let in_hl = HighLevelSinkWithFinal::from_ffi(in_sink);
 
-        let total_start = Instant::now();
-        let chunk_sec = args.chunk_sec;
+            // 6. Setup V2 output sink: an mpsc channel whose receiver we own,
+            //    wrapped into a HighLevelSink for the plugin's run_stream to
+            //    push results into.
+            let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+            let out_sink = HighLevelSink::from_ffi(OutputSink::from_sender(out_tx));
 
-        // 8. Feed task: stream remaining audio chunks into the plugin's input sink.
-        let feed_handle = tokio::spawn(async move {
-            let mut chunk_count: u64 = 1; // first chunk already sent
-            loop {
-                let buf_opt = audio_dec.decode_buffered_fill_next(None);
-                match buf_opt {
-                    Ok(Some(buf)) => {
-                        let pcm: Vec<f32> = buf.chan(0).to_vec();
-                        let resampled = if let Some(ref mut r) = resampler {
-                            r.process_chunk(&pcm)?
-                        } else {
-                            pcm
-                        };
-                        let arg = build_streaming_arg(f32_to_i16_bytes(&resampled), lang);
-                        if in_hl.send(arg.encode_to_vec()).await.is_err() {
-                            eprintln!("Feed sink closed unexpectedly");
+            // 7. Encode initial request and pass it via run_stream `args`
+            //    (V2 contract: the initial request travels through `args`; the
+            //    client-stream channel carries only subsequent feed chunks).
+            let lang = parse_language(&args.language);
+            let initial_arg = build_streaming_arg(f32_to_i16_bytes(&first_resampled), lang);
+            let initial_buf = initial_arg.encode_to_vec();
+
+            let plugin_c = plugin.clone();
+            let run_handle = tokio::spawn(async move {
+                plugin_c
+                    .lock()
+                    .await
+                    .run_stream(
+                        initial_buf,
+                        HashMap::new(),
+                        Some("run_streaming".to_string()),
+                        out_sink,
+                    )
+                    .await
+            });
+            eprintln!("Stream started.");
+
+            let total_start = Instant::now();
+            let chunk_sec = args.chunk_sec;
+
+            // 8. Feed task: stream remaining audio chunks into the plugin's input sink.
+            let feed_handle = tokio::spawn(async move {
+                let mut chunk_count: u64 = 1; // first chunk already sent
+                loop {
+                    let buf_opt = audio_dec.decode_buffered_fill_next(None);
+                    match buf_opt {
+                        Ok(Some(buf)) => {
+                            let pcm: Vec<f32> = buf.chan(0).to_vec();
+                            let resampled = if let Some(ref mut r) = resampler {
+                                r.process_chunk(&pcm)?
+                            } else {
+                                pcm
+                            };
+                            let arg = build_streaming_arg(f32_to_i16_bytes(&resampled), lang);
+                            if chunk_count >= max_chunks {
+                                break;
+                            }
+                            if in_hl.send(arg.encode_to_vec(), false).await.is_err() {
+                                eprintln!("Feed sink closed unexpectedly");
+                                break;
+                            }
+                            chunk_count += 1;
+                            tokio::time::sleep(Duration::from_secs_f64(chunk_sec)).await;
+                        }
+                        Ok(None) => {
+                            if let Some(ref mut r) = resampler {
+                                let flushed = r.flush(&[])?;
+                                if !flushed.is_empty() {
+                                    let arg = build_streaming_arg(f32_to_i16_bytes(&flushed), lang);
+                                    let _ = in_hl.send(arg.encode_to_vec(), false).await;
+                                }
+                            }
                             break;
                         }
-                        chunk_count += 1;
-                        tokio::time::sleep(Duration::from_secs_f64(chunk_sec)).await;
-                    }
-                    Ok(None) => {
-                        if let Some(ref mut r) = resampler {
-                            let flushed = r.flush(&[])?;
-                            if !flushed.is_empty() {
-                                let arg = build_streaming_arg(f32_to_i16_bytes(&flushed), lang);
-                                let _ = in_hl.send(arg.encode_to_vec()).await;
-                            }
+                        Err(e) => {
+                            eprintln!("Audio decode error: {}", e);
+                            break;
                         }
-                        break;
-                    }
-                    Err(e) => {
-                        eprintln!("Audio decode error: {}", e);
-                        break;
                     }
                 }
+                // Dropping `in_hl` here closes the input mpsc → plugin sees EOF
+                // and finalizes (after flushing the resampler tail).
+                drop(in_hl);
+                Ok::<u64, anyhow::Error>(chunk_count)
+            });
+
+            // 9. Receive loop: drain output sink until EOF (sink dropped by run_stream).
+            let mut confirmed_text = String::new();
+            while let Some(data) = out_rx.recv().await {
+                let infer_start = Instant::now();
+                let result = WhisperStreamingResult::decode(data.as_slice())
+                    .map_err(|e| anyhow!("decode streaming result error: {}", e))?;
+                let infer_elapsed = infer_start.elapsed();
+                display_result(&result, &mut confirmed_text, infer_elapsed, &total_start);
             }
-            // Dropping `in_hl` here closes the input mpsc → plugin sees EOF
-            // and finalizes (after flushing the resampler tail).
-            drop(in_hl);
-            Ok::<u64, anyhow::Error>(chunk_count)
-        });
 
-        // 9. Receive loop: drain output sink until EOF (sink dropped by run_stream).
-        let mut confirmed_text = String::new();
-        while let Some(data) = out_rx.recv().await {
-            let infer_start = Instant::now();
-            let result = WhisperStreamingResult::decode(data.as_slice())
-                .map_err(|e| anyhow!("decode streaming result error: {}", e))?;
-            let infer_elapsed = infer_start.elapsed();
-            display_result(&result, &mut confirmed_text, infer_elapsed, &total_start);
+            // 10. Await feed task and run_stream task, then show stats.
+            let chunk_count = feed_handle
+                .await
+                .map_err(|e| anyhow!("feed task join: {}", e))??;
+            let run_result = run_handle
+                .await
+                .map_err(|e| anyhow!("run_stream join: {}", e))?;
+            if let Err(e) = run_result {
+                eprintln!("run_stream returned error: {}", e);
+            }
+
+            let total_elapsed = total_start.elapsed().as_secs_f64();
+            print_stats(&confirmed_text, chunk_count, total_elapsed, audio_duration);
+            eprintln!("=== session {session} end; vram={}", vram_used());
         }
-
-        // 10. Await feed task and run_stream task, then show stats.
-        let chunk_count = feed_handle
-            .await
-            .map_err(|e| anyhow!("feed task join: {}", e))??;
-        let run_result = run_handle
-            .await
-            .map_err(|e| anyhow!("run_stream join: {}", e))?;
-        if let Err(e) = run_result {
-            eprintln!("run_stream returned error: {}", e);
-        }
-
-        let total_elapsed = total_start.elapsed().as_secs_f64();
-        print_stats(&confirmed_text, chunk_count, total_elapsed, audio_duration);
         Ok::<(), anyhow::Error>(())
     })
 }

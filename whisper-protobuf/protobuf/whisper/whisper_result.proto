@@ -7,6 +7,14 @@ message WhisperResult {
     double start = 1;
     double duration = 2;
     string text = 3;
+    // Average log probability of the decoded tokens of the source window
+    // (lower = less confident).
+    double avg_logprob = 4;
+    // Probability that the source window contains no speech.
+    double no_speech_prob = 5;
+    // True when start/duration were inferred or clamped because the decoded
+    // timestamp tags were missing or non-monotonic; times are approximate.
+    bool timestamp_adjusted = 6;
   }
   // Recognized speech segments with timestamps.
   repeated WhisperSegment segments = 1;

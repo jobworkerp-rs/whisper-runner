@@ -18,6 +18,8 @@ pub struct SpecialTokens {
     pub eot_token: u32,
     pub no_speech_token: u32,
     pub no_timestamps_token: u32,
+    /// `<|0.00|>`, the first timestamp token; every larger id is a timestamp.
+    pub timestamp_begin: u32,
 }
 
 /// Resolve special token IDs from the tokenizer.
@@ -28,6 +30,7 @@ pub fn resolve_special_tokens(tokenizer: &Tokenizer) -> Result<SpecialTokens> {
     let translate_token = token_id(tokenizer, TRANSLATE_TOKEN)?;
     let eot_token = token_id(tokenizer, EOT_TOKEN)?;
     let no_timestamps_token = token_id(tokenizer, NO_TIMESTAMPS_TOKEN)?;
+    let timestamp_begin = token_id(tokenizer, "<|0.00|>")?;
     let no_speech_token = NO_SPEECH_TOKENS
         .iter()
         .find_map(|token| token_id(tokenizer, token).ok());
@@ -43,6 +46,7 @@ pub fn resolve_special_tokens(tokenizer: &Tokenizer) -> Result<SpecialTokens> {
         eot_token,
         no_speech_token,
         no_timestamps_token,
+        timestamp_begin,
     })
 }
 

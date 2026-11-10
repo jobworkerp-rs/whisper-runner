@@ -70,10 +70,23 @@ impl MyResampler {
             Self::append_frames(&mut outdata, outbuffer, nbr_out);
         }
 
-        // let mut waves_out = resampler.process(&waves_in, None)?;
-        //        tracing::debug!("resampled waves: {:?}", waves_out.len());
+        // The partial block above is zero-padded to a full block, so the
+        // output is longer than the input warrants. Without cutting it, every
+        // call would lengthen the audio and timestamps of chunked input would
+        // drift. (The output is already aligned with the input, so no leading
+        // delay is trimmed; see `impulse_is_not_delayed`.)
+        let expected = (samples.len() as f64 * self.rate as f64).round() as usize;
+        while !samples.is_empty() && outdata[0].len() < expected {
+            let (_nbr_in, nbr_out) = self
+                .resampler
+                .process_partial_into_buffer(None::<&[&[f32]]>, outbuffer, None)
+                .unwrap();
+            Self::append_frames(&mut outdata, outbuffer, nbr_out);
+        }
         self.resampler.reset();
-        outdata.pop().ok_or(anyhow!("no resampled waves"))
+        let mut out = outdata.pop().ok_or(anyhow!("no resampled waves"))?;
+        out.truncate(expected);
+        Ok(out)
     }
 
     fn append_frames(buffers: &mut [Vec<f32>], additional: &[Vec<f32>], nbr_frames: usize) {
@@ -81,5 +94,43 @@ impl MyResampler {
             .iter_mut()
             .zip(additional.iter())
             .for_each(|(b, a)| b.extend_from_slice(&a[..nbr_frames]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_length_matches_rate_ratio() {
+        for n in [0usize, 1, 1000, 22050, 22050 * 3 + 7] {
+            let mut r = MyResampler::new(22050, 16000);
+            let out = r.resample(&vec![0.1f32; n]).unwrap();
+            let expected = (n as f64 * 16000.0 / 22050.0).round() as usize;
+            assert_eq!(out.len(), expected, "input {n}");
+        }
+    }
+
+    #[test]
+    fn chunked_output_has_no_drift() {
+        let mut r = MyResampler::new(22050, 16000);
+        let chunked: usize = (0..9)
+            .map(|_| r.resample(&vec![0.1f32; 22050]).unwrap().len())
+            .sum();
+        assert_eq!(chunked, 9 * 16000);
+    }
+
+    #[test]
+    fn impulse_is_not_delayed() {
+        let mut input = vec![0f32; 22050];
+        input[11025] = 1.0; // 0.5s
+        let out = MyResampler::new(22050, 16000).resample(&input).unwrap();
+        let peak = out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        assert!(peak.abs_diff(8000) <= 1, "peak at {peak}");
     }
 }

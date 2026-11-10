@@ -1,192 +1,195 @@
-name: Release Plugin
+name: Release
 
+# Maintained in the private gitea source and published to this repository by
+# its release sync together with the rest of .github/; edit it there, not here.
+# The release sync pushes a vMAJOR.MINOR.PATCH tag, which builds the plugin
+# for every supported platform and attaches the binaries, SHA256SUMS and
+# build provenance attestations to the GitHub Release for the tag.
+#
+# Self-hosted runners are shared with other public repositories, so only a
+# tag push (which needs write access) may start this workflow, the build jobs
+# get a read-only token, and every job is limited to GitHub so that the
+# private source, which tracks this file, never runs it.
+# scripts/test-public-release-workflow.py enforces these rules.
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+# A re-pushed tag re-runs this; let a fresh run supersede an in-flight one
+# without cancelling (avoid a half-uploaded release).
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+# `shell: bash` makes every step run as `bash -e -o pipefail`.
+defaults:
+  run:
+    shell: bash
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-
-permissions:
-  contents: write
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: '1'
 
 jobs:
-  build-and-publish:
-    name: Build and Publish
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    container: ${{ vars.BUILD_CONTAINER || '' }}
-
+  build:
+    name: Build ${{ matrix.name }}
+    if: github.server_url == 'https://github.com'
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Built on the oldest maintained GitHub-hosted image so the plugin
+          # loads on glibc 2.35 (Ubuntu 22.04) and newer.
+          - name: linux-x86_64-cpu
+            runs_on: ubuntu-22.04
+            features: ''
+            platform: linux-x86_64
+            lib: libwhisper_runner.so
+            asset: whisper_runner-x86_64-linux.so.xz
+            extra_env: MAX_GLIBC=2.35
+          # The k8s runner image is Ubuntu 24.04 with CUDA 12.8. Kernels are
+          # embedded as compute_89 PTX, which the driver JIT-compiles on
+          # Ada (sm_89) and newer GPUs. flash-attn and cuDNN are left out:
+          # whisper never calls flash-attn, and cuDNN only accelerates the two
+          # encoder convolutions while adding a runtime dependency.
+          # CUDARC_CUDA_VERSION pins the CUDA API cudarc binds to, so an image
+          # update with a newer toolkit cannot silently change the binary.
+          - name: linux-x86_64-cuda
+            runs_on: lookback-linux-cuda
+            features: cuda
+            platform: linux-x86_64
+            lib: libwhisper_runner.so
+            asset: whisper_runner_cuda-x86_64-linux-cuda12.8-cc89.so.xz
+            extra_env: MAX_GLIBC=2.39 CUDA_COMPUTE_CAP=89 CUDARC_CUDA_VERSION=12080
+          # GitHub-hosted Apple Silicon: the self-hosted macOS runner of the
+          # organization is dedicated to another repository.
+          - name: darwin-arm64-metal
+            runs_on: macos-15
+            features: metal
+            platform: darwin-arm64
+            lib: libwhisper_runner.dylib
+            asset: whisper_runner_metal-aarch64-darwin.dylib.xz
+            extra_env: MACOSX_DEPLOYMENT_TARGET=14.0
     steps:
-      - name: Install Node.js and npm
-        if: vars.BUILD_CONTAINER != ''
-        run: |
-          apt-get update
-          apt-get install -y curl git-lfs jq
-          curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
-          apt-get install -y nodejs
-
-      - name: Setup CUDA environment
-        if: vars.CUDA_COMPUTE_CAP != ''
-        run: |
-          echo "NVIDIA_VISIBLE_DEVICES=all" >> $GITHUB_ENV
-          echo "NVIDIA_DRIVER_CAPABILITIES=compute,utility" >> $GITHUB_ENV
-          echo "CUDA_COMPUTE_CAP=${{ vars.CUDA_COMPUTE_CAP }}" >> $GITHUB_ENV
-          ln -sf /usr/lib/x86_64-linux-gnu/libcudnn.so.9 /usr/lib/x86_64-linux-gnu/libcudnn.so
-
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-          token: ${{ secrets.GITHUB_TOKEN }}
-          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Export platform settings
+        env:
+          EXTRA_ENV: ${{ matrix.extra_env }}
+        run: |
+          for kv in ${EXTRA_ENV}; do
+            echo "${kv}" >>"${GITHUB_ENV}"
+          done
 
       - name: Install protoc
-        if: vars.BUILD_CONTAINER == ''
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: bash scripts/install-protoc.sh "${RUNNER_TEMP}/protoc"
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-registry-
+          toolchain: stable
 
-      - name: Cache cargo git
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-git-
-
-      - name: Cache target directory
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: ${{ runner.os }}-target-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-target-
-
-      - name: Build
-        run: cargo build --release ${{ vars.CARGO_FEATURES && format('--features {0}', vars.CARGO_FEATURES) }}
-
-      - name: Run tests
+      # No Rust cache: GitHub scopes caches to the ref, and a tag-only
+      # workflow can never restore what a previous tag saved, so it would only
+      # spend runner time uploading target/.
+      - name: Show build environment
+        env:
+          EXTRA_ENV: ${{ matrix.extra_env }}
         run: |
-          cargo test --release ${{ vars.CARGO_FEATURES && format('--features {0}', vars.CARGO_FEATURES) }} -- --test-threads=1
-
-      - name: Generate tag
-        id: tag
-        run: |
-          TAG_VERSION=$(git show --no-patch --no-notes --pretty='%ci' HEAD | sed -e 's/^\([0-9]\+\)\-\([0-9]\+\)\-\([0-9]\+\)\s\([0-9]\+\):\([0-9]\+\):\([0-9]\+\).*$/\1\2\3_\4\5\6/')
-          echo "tag=$TAG_VERSION" >> $GITHUB_OUTPUT
-          echo "Generated tag: $TAG_VERSION"
-
-      - name: Rename artifacts
-        id: artifacts
-        run: |
-          SUFFIX="${{ vars.ASSET_SUFFIX }}"
-          ARCH=$(uname -m)
-          OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-          CUDA_CC="${{ vars.CUDA_COMPUTE_CAP }}"
-
-          PLATFORM="${ARCH}-${OS}"
-          if [ -n "$CUDA_CC" ]; then
-            CUDA_VER=$(nvcc --version | grep -o 'release [0-9]*\.[0-9]*' | grep -o '[0-9]*\.[0-9]*')
-            echo "Detected CUDA version: ${CUDA_VER}"
-            PLATFORM="${PLATFORM}-cuda${CUDA_VER}-cc${CUDA_CC}"
-          fi
-
-          mkdir -p artifacts
-          LIBS=$(cargo metadata --no-deps --format-version=1 \
-            | jq -r '.packages[].targets[] | select(.kind[] == "cdylib" or .kind[] == "dylib") | .name' \
-            | sed 's/-/_/g')
-          for name in $LIBS; do
-            f="target/release/lib${name}.so"
-            if [ ! -f "$f" ]; then
-              echo "ERROR: expected $f not found"
-              exit 1
-            fi
-            dest="artifacts/${name}${SUFFIX}-${PLATFORM}.so.xz"
-            xz -c -9 "$f" > "$dest"
-            echo "Compressed: $f -> $dest ($(stat -c%s "$dest" 2>/dev/null || stat -f%z "$dest") bytes)"
-          done
-
-      - name: Publish to GitHub Release
-        run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          REPO="${{ vars.GH_RELEASE_REPO || github.repository }}"
-          TOKEN="${{ secrets.GH_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}"
-          API="https://api.github.com/repos/${REPO}"
-          AUTH="Authorization: token ${TOKEN}"
-
-          # Create release (target_commitish=main so tag is created on remote)
-          echo "Creating release for tag: ${TAG} on repo: ${REPO}"
-          CREATE_RESP=$(curl -s -w "\n%{http_code}" -X POST "${API}/releases" \
-            -H "${AUTH}" \
-            -H "Content-Type: application/json" \
-            -d "{\"tag_name\":\"${TAG}\",\"name\":\"${TAG}\",\"body\":\"Build ${TAG}\",\"target_commitish\":\"main\"}")
-          CREATE_HTTP=$(echo "$CREATE_RESP" | tail -1)
-          CREATE_BODY=$(echo "$CREATE_RESP" | sed '$d')
-          echo "Create release HTTP status: $CREATE_HTTP"
-          if [ "$CREATE_HTTP" = "201" ]; then
-            echo "Release created successfully"
-          elif [ "$CREATE_HTTP" = "422" ]; then
-            echo "Release already exists, continuing..."
+          uname -a
+          if [ "$(uname -s)" = Darwin ]; then
+            sw_vers
+            xcrun --show-sdk-version || true
           else
-            echo "Unexpected response: $CREATE_BODY"
+            grep -E '^(NAME|VERSION)=' /etc/os-release
+            ldd --version | head -n 1
           fi
+          rustc --version --verbose
+          "${PROTOC}" --version
+          if command -v nvcc >/dev/null; then nvcc --version | tail -n 2; fi
+          echo "platform settings: ${EXTRA_ENV}"
 
-          # Get release ID
-          GET_RESP=$(curl -s -w "\n%{http_code}" "${API}/releases/tags/${TAG}" -H "${AUTH}")
-          GET_HTTP=$(echo "$GET_RESP" | tail -1)
-          GET_BODY=$(echo "$GET_RESP" | sed '$d')
-          if [ "$GET_HTTP" != "200" ]; then
-            echo "ERROR: Could not find release for tag ${TAG} (HTTP ${GET_HTTP})"
-            echo "$GET_BODY"
-            exit 1
-          fi
-          RELEASE_ID=$(echo "$GET_BODY" | grep -o '"id" *: *[0-9]*' | head -1 | grep -o '[0-9]*')
-          echo "Release ID: $RELEASE_ID"
+      - name: Build plugin
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          cargo build --release --locked -p whisper-runner --lib ${FEATURES:+--features "${FEATURES}"}
 
-          # Upload assets
-          UPLOAD_URL="https://uploads.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets"
-          echo "Upload URL: ${UPLOAD_URL}"
-          echo "Artifacts to upload:"
-          ls -lh artifacts/*.so.xz
+      - name: Verify plugin
+        run: bash scripts/verify-plugin-artifact.sh "target/release/${{ matrix.lib }}" "${{ matrix.platform }}"
 
-          for f in artifacts/*.so.xz; do
-            filename=$(basename "$f")
-            filesize=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f")
-            echo "Processing: $filename (${filesize} bytes)"
+      # Compressed in the publish job: neither macOS nor the k8s runner image
+      # is guaranteed to ship xz.
+      - name: Stage plugin under its release name
+        env:
+          ASSET: ${{ matrix.asset }}
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.lib }}" "dist/${ASSET%.xz}"
+          ls -l dist
 
-            # Delete existing asset if present
-            echo "Checking for existing asset..."
-            ASSETS_JSON=$(curl -s --max-time 30 "${API}/releases/${RELEASE_ID}/assets" -H "${AUTH}")
-            ASSET_ID=$(echo "$ASSETS_JSON" | grep -B2 "\"name\" *: *\"${filename}\"" | grep -o '"id" *: *[0-9]*' | grep -o '[0-9]*' || true)
-            if [ -n "$ASSET_ID" ]; then
-              curl -s --max-time 30 -X DELETE "${API}/releases/assets/${ASSET_ID}" -H "${AUTH}"
-              echo "Deleted existing asset: $filename (ID: $ASSET_ID)"
-            else
-              echo "No existing asset found"
-            fi
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
 
-            # Upload (with extended timeout for large files)
-            echo "Uploading $filename..."
-            UPLOAD_HTTP=$(curl -s -o /tmp/upload_resp.json -w "%{http_code}" \
-              --max-time 600 \
-              -X POST "${UPLOAD_URL}?name=${filename}" \
-              -H "${AUTH}" \
-              -H "Content-Type: application/octet-stream" \
-              --data-binary "@${f}")
-            echo "Upload HTTP status: $UPLOAD_HTTP"
-            if [ "$UPLOAD_HTTP" = "201" ]; then
-              echo "Uploaded: $filename"
-            else
-              echo "ERROR: Failed to upload $filename (HTTP ${UPLOAD_HTTP})"
-              cat /tmp/upload_resp.json 2>/dev/null || true
-              exit 1
-            fi
-          done
+  # Runs on a GitHub-hosted runner: the only job holding a write token, and
+  # the one that signs the provenance of what the build jobs produced.
+  publish:
+    name: Publish GitHub Release
+    if: github.server_url == 'https://github.com'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compress plugins and write checksums and release notes
+        run: |
+          xz -9 -T0 dist/*
+          (cd dist && sha256sum -- *.xz >SHA256SUMS && cat SHA256SUMS)
+          # The release sync commit lists the changes since the previous release.
+          git log -1 --format=%B >release-notes.md
+          cat release-notes.md
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.xz
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.xz
+            dist/SHA256SUMS

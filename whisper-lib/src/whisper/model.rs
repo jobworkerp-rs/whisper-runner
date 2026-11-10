@@ -138,7 +138,7 @@ impl WhisperLoaderImpl {
             match self.model {
                 WhichModel::TinyEn => Ok(Some("tiny-en".to_string())),
                 WhichModel::Tiny => Ok(Some("tiny".to_string())),
-                _ => Err(anyhow!("no quantized support for {:?}", &self.model)),
+                _ => Err(anyhow!("no quantized support for {:?}", self.model)),
             }?
         } else {
             None
@@ -151,7 +151,7 @@ impl WhisperLoaderImpl {
         let (model_id, revision) = self
             .model
             .model_and_revision(self.quantized)
-            .ok_or(anyhow!("no model for {:?}", &self.model))?;
+            .ok_or(anyhow!("no model for {:?}", self.model))?;
 
         let setting: HFModelSetting = HFModelSetting::from(
             model_id.to_string(),

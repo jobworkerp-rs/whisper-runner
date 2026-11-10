@@ -8,7 +8,7 @@ A Whisper speech recognition plugin for [jobworkerp-rs](https://github.com/jobwo
 
 - **15 Whisper model variants** — from `tiny` to `large-v3`, including distilled models
 - **3 execution modes** — file/URL input, raw PCM input, and real-time streaming
-- **GPU acceleration** — NVIDIA CUDA (with cuDNN / Flash Attention) and Apple Metal
+- **GPU acceleration** — NVIDIA CUDA and Apple Metal
 - **99 languages** supported with automatic language detection
 - **Streaming transcription** — real-time speech recognition with configurable chunking and alignment policies
 
@@ -37,10 +37,10 @@ git submodule update --init --recursive
 cargo build
 
 # Linux with CUDA support
-cargo build --features cuda,cudnn,flash-attn
+cargo build --features cuda
 
 # Release build (Linux/CUDA)
-cargo build --release --features cuda,cudnn,flash-attn
+cargo build --release --features cuda
 
 # macOS with Metal
 cargo build --features metal
@@ -51,11 +51,8 @@ cargo build --features metal
 | Flag | Description |
 |---|---|
 | `cuda` | NVIDIA CUDA support |
-| `cudnn` | cuDNN optimization (use with `cuda`) |
-| `flash-attn` | Flash Attention optimization (CUDA only) |
 | `metal` | Apple Metal support (macOS) |
 | `accelerate` | Apple Accelerate framework (macOS CPU) |
-| `mkl` | Intel MKL support |
 
 ## Usage
 
@@ -73,15 +70,15 @@ The plugin exposes three methods via the `MultiMethodPluginRunner` interface:
 
 ```bash
 # Basic transcription
-cargo run --release --features cuda,cudnn,flash-attn --bin whisper-test -- \
+cargo run --release --features cuda --bin whisper-test -- \
     --input path/to/audio.mp3
 
 # With timestamps and translation
-cargo run --release --features cuda,cudnn,flash-attn --bin whisper-test -- \
-    --input audio.mp3 --task translate --timestamps true
+cargo run --release --features cuda --bin whisper-test -- \
+    --input audio.mp3 --task translate --timestamps
 
 # Specify language
-cargo run --release --features cuda,cudnn,flash-attn --bin whisper-test -- \
+cargo run --release --features cuda --bin whisper-test -- \
     --input audio.mp3 --language ja
 ```
 
@@ -124,10 +121,10 @@ cargo run --release --features cuda,cudnn,flash-attn --bin whisper-test -- \
 cargo test --release -- --test-threads=1
 
 # With CUDA
-cargo test --release --features cuda,cudnn,flash-attn -- --test-threads=1
+cargo test --release --features cuda -- --test-threads=1
 
 # Single test
-cargo test --release --features cuda,cudnn,flash-attn test_name -- --test-threads=1
+cargo test --release --features cuda test_name -- --test-threads=1
 ```
 
 > **Note**: `--test-threads=1` is required to avoid GPU memory contention.
@@ -148,7 +145,7 @@ whisper-plugin/
 
 1. `load()` — Load model with `WhisperSetting` (protobuf)
 2. `run()` — Receive audio via the selected method
-3. Audio → Resample to 16kHz → Mel spectrogram → Whisper decode → `WhisperResult` (text segments)
+3. Audio → Resample to 16kHz → Mel spectrogram → Whisper decode → `WhisperResult` (text segments with `avg_logprob` / `no_speech_prob`; `timestamp_adjusted` marks approximate times corrected from malformed timestamp tags)
 
 ## License
 

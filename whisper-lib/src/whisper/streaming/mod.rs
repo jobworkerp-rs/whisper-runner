@@ -7,6 +7,7 @@ pub mod dtw;
 pub mod hypothesis_buffer;
 pub mod local_agreement;
 pub mod processor;
+pub mod segment_decoder;
 
 use anyhow::Result;
 use candle_core::Tensor;

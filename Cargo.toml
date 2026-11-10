@@ -1,5 +1,5 @@
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 authors = ["sutr"]
 name = "whisper plugin"
@@ -14,9 +14,6 @@ members = [
     "whisper-protobuf",
     "whisper-lib",
     "whisper-runner",
-]
-exclude = [
-    "modules/candle",
 ]
 
 [profile.release]
@@ -80,9 +77,4 @@ tracing-subscriber = "0.3"
 tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
 url = "2"
 zip = { version = "8", default-features = false }
-
-#[patch."https://github.com/sutr-app/candle.git"]
-#candle-core = { path = "modules/candle/candle-core" }
-#candle-datasets = { path = "modules/candle/candle-datasets" }
-#candle-nn = { path = "modules/candle/candle-nn" }
-#candle-transformers = { path = "modules/candle/candle-transformers" }
+flate2 = "1"

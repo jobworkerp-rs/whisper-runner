@@ -1,6 +1,6 @@
 [package]
 name = "whisper-runner"
-version = "0.0.1"
+version.workspace = true
 edition = "2024"
 
 [lib]
@@ -21,7 +21,7 @@ path = "src/streaming_test.rs"
 
 [dependencies]
 # V2 plugin ABI: PluginV2 trait, FFI types, register_plugin_v2! macro.
-jobworkerp-plugin-abi = { git = "https://gitea.sutr.app/jobworkerp-rs/jobworkerp-rs.git", branch = "main", package = "jobworkerp-plugin-abi" }
+jobworkerp-plugin-abi = { git = "https://github.com/jobworkerp-rs/jobworkerp-rs.git", branch = "main", package = "jobworkerp-plugin-abi" }
 # Still needed for the proto types (MethodSchema, MethodJsonSchema, StreamingOutputType)
 # used to build the schema bytes returned via PluginV2::method_proto_map.
 jobworkerp-client = { path = "../modules/jobworkerp-client" }
@@ -82,7 +82,5 @@ workspace = true
 [features]
 default = []
 cuda = ["whisper-lib/cuda", "candle-wrapper/cuda", "candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
-cudnn = ["whisper-lib/cudnn", "candle-wrapper/cudnn", "candle-core/cudnn"]
-flash-attn = ["cuda", "whisper-lib/flash-attn", "candle-wrapper/flash-attn", "candle-transformers/flash-attn"]
 metal = ["whisper-lib/metal", "candle-wrapper/metal", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
 accelerate = ["whisper-lib/accelerate", "candle-wrapper/accelerate", "candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]

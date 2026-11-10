@@ -74,4 +74,13 @@ message StreamingConfig {
     // Audio retained after a backlog drop, in seconds. Default: 30 (the
     // Whisper encoder's max input window).
     optional double keep_after_drop_sec = 10;
+
+    // Drain the full pending PCM through the encoder before
+    // `processor.finish()` on `is_final=true`. Default: false (the
+    // backlog is dropped so finalize returns promptly; the recognised
+    // text covers only what the encoder had already processed). Set
+    // true for offline / batch use cases where the caller can tolerate
+    // waiting for the whole tail and wants the transcript to cover
+    // every fed sample.
+    optional bool drain_final_backlog = 11;
 }
