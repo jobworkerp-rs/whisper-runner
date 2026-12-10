@@ -1,7 +1,7 @@
 name: Release
 
-# Maintained in the private gitea source and published to this repository by
-# its release sync together with the rest of .github/; edit it there, not here.
+# Maintained in a private source repository and published here by its release
+# sync together with the rest of .github/; changes made here are overwritten.
 # The release sync pushes a vMAJOR.MINOR.PATCH tag, which builds the plugin
 # for every supported platform and attaches the binaries, SHA256SUMS and
 # build provenance attestations to the GitHub Release for the tag.
@@ -9,8 +9,8 @@ name: Release
 # Self-hosted runners are shared with other public repositories, so only a
 # tag push (which needs write access) may start this workflow, the build jobs
 # get a read-only token, and every job is limited to GitHub so that the
-# private source, which tracks this file, never runs it.
-# scripts/test-public-release-workflow.py enforces these rules.
+# private source, which tracks this file, never runs it. The private source
+# checks these rules on every change.
 on:
   push:
     tags:
@@ -50,7 +50,6 @@ jobs:
           - name: linux-x86_64-cpu
             runs_on: ubuntu-22.04
             features: ''
-            platform: linux-x86_64
             lib: libwhisper_runner.so
             asset: whisper_runner-x86_64-linux.so.xz
             extra_env: MAX_GLIBC=2.35
@@ -64,7 +63,6 @@ jobs:
           - name: linux-x86_64-cuda
             runs_on: lookback-linux-cuda
             features: cuda
-            platform: linux-x86_64
             lib: libwhisper_runner.so
             asset: whisper_runner_cuda-x86_64-linux-cuda12.8-cc89.so.xz
             extra_env: MAX_GLIBC=2.39 CUDA_COMPUTE_CAP=89 CUDARC_CUDA_VERSION=12080
@@ -73,7 +71,6 @@ jobs:
           - name: darwin-arm64-metal
             runs_on: macos-15
             features: metal
-            platform: darwin-arm64
             lib: libwhisper_runner.dylib
             asset: whisper_runner_metal-aarch64-darwin.dylib.xz
             extra_env: MACOSX_DEPLOYMENT_TARGET=14.0
@@ -93,7 +90,7 @@ jobs:
           done
 
       - name: Install protoc
-        run: bash scripts/install-protoc.sh "${RUNNER_TEMP}/protoc"
+        uses: sutr-app/portable-binary-release/install-protoc@a02e3397dffd237ccfe49945304a185533a67ec7 # v1.0.0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -126,18 +123,31 @@ jobs:
         run: |
           cargo build --release --locked -p whisper-runner --lib ${FEATURES:+--features "${FEATURES}"}
 
-      - name: Verify plugin
-        run: bash scripts/verify-plugin-artifact.sh "target/release/${{ matrix.lib }}" "${{ matrix.platform }}"
-
       # Compressed in the publish job: neither macOS nor the k8s runner image
       # is guaranteed to ship xz.
       - name: Stage plugin under its release name
+        id: staged
         env:
+          LIB: ${{ matrix.lib }}
           ASSET: ${{ matrix.asset }}
         run: |
           mkdir -p dist
-          cp "target/release/${{ matrix.lib }}" "dist/${ASSET%.xz}"
+          cp "target/release/${LIB}" "dist/${ASSET%.xz}"
+          echo "file=dist/${ASSET%.xz}" >>"${GITHUB_OUTPUT}"
           ls -l dist
+
+      # What makes the plugin unusable on the user's machine: the FFI entry
+      # points the jobworkerp loader resolves and the platform floors set by
+      # extra_env. The CUDA libraries are loaded at run time (cudarc), so they
+      # are not dynamic dependencies to check.
+      - name: Verify plugin
+        uses: sutr-app/portable-binary-release/verify-binary@a02e3397dffd237ccfe49945304a185533a67ec7 # v1.0.0
+        with:
+          files: ${{ steps.staged.outputs.file }}
+          kind: shared-library
+          max-glibc: ${{ env.MAX_GLIBC }}
+          macos-deployment-target: ${{ env.MACOSX_DEPLOYMENT_TARGET }}
+          required-symbols: load_multi_method_plugin_v2 free_multi_method_plugin_v2
 
       - name: Upload build artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
