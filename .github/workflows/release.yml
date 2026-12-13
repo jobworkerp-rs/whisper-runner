@@ -55,19 +55,21 @@ jobs:
             lib: libwhisper_runner.so
             asset: whisper_runner-x86_64-linux.so.xz
             extra_env: MAX_GLIBC=2.35
-          # The k8s runner image is Ubuntu 24.04 with CUDA 12.8. Kernels are
+          # The k8s runner image is Ubuntu 24.04 with CUDA 13.0. Kernels are
           # embedded as compute_89 PTX, which the driver JIT-compiles on
           # Ada (sm_89) and newer GPUs. flash-attn and cuDNN are left out:
           # whisper never calls flash-attn, and cuDNN only accelerates the two
           # encoder convolutions while adding a runtime dependency.
-          # CUDARC_CUDA_VERSION pins the CUDA API cudarc binds to, so an image
-          # update with a newer toolkit cannot silently change the binary.
+          # CUDARC_CUDA_VERSION only pins the CUDA API cudarc binds to; the
+          # linked library sonames and the PTX version (hence the driver
+          # floor) come from the runner image's toolkit, so the asset name and
+          # the manifest must change with that image.
           - name: linux-x86_64-cuda
             runs_on: lookback-linux-cuda
             features: cuda
             lib: libwhisper_runner.so
-            asset: whisper_runner_cuda-x86_64-linux-cuda12.8-cc89.so.xz
-            extra_env: MAX_GLIBC=2.39 CUDA_COMPUTE_CAP=89 CUDARC_CUDA_VERSION=12080
+            asset: whisper_runner_cuda-x86_64-linux-cuda13.0-cc89.so.xz
+            extra_env: MAX_GLIBC=2.39 CUDA_COMPUTE_CAP=89 CUDARC_CUDA_VERSION=13000
           # GitHub-hosted Apple Silicon: the self-hosted macOS runner of the
           # organization is dedicated to another repository.
           - name: darwin-arm64-metal
@@ -92,10 +94,10 @@ jobs:
           done
 
       - name: Install protoc
-        uses: sutr-app/portable-binary-release/install-protoc@a02e3397dffd237ccfe49945304a185533a67ec7 # v1.0.0
+        uses: sutr-app/portable-binary-release/install-protoc@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
 
@@ -149,10 +151,11 @@ jobs:
 
       # What makes the plugin unusable on the user's machine: the FFI entry
       # points the jobworkerp loader resolves and the platform floors set by
-      # extra_env. The CUDA libraries are loaded at run time (cudarc), so they
-      # are not dynamic dependencies to check.
+      # extra_env. The CUDA libraries are linked dynamically (cudarc) under the
+      # major version of the build toolkit, which the asset name records, so
+      # they are not checked here.
       - name: Verify plugin
-        uses: sutr-app/portable-binary-release/verify-binary@a02e3397dffd237ccfe49945304a185533a67ec7 # v1.0.0
+        uses: sutr-app/portable-binary-release/verify-binary@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
         with:
           files: ${{ steps.staged.outputs.file }}
           kind: shared-library
@@ -292,7 +295,7 @@ jobs:
             dist/${{ env.PLUGIN_MANIFEST }}
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
