@@ -12,7 +12,7 @@
     {
       "name": "cuda13.0-cc89",
       "target": "x86_64-unknown-linux-gnu",
-      "accelerator": { "type": "nvidia_cuda", "min_compute_capability": "8.9", "min_driver_version": "580" },
+      "accelerator": { "type": "nvidia_cuda", "min_compute_capability": "8.9", "min_driver_version": "580", "cuda_runtime": "13" },
       "asset": "whisper_runner_cuda-x86_64-linux-cuda13.0-cc89.so.xz",
       "file_name": "libwhisper_runner.so"
     },

@@ -272,7 +272,7 @@ jobs:
 
       # Written outside dist/, which gets compressed as a whole.
       - name: Write the plugin manifest
-        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/plugin-manifest@a8f2253ee747a9bb2bd8697b510eaa467f8942e9
+        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/plugin-manifest@65a7b0202716947cfdaaa3a707d17dbc42c335c9
         with:
           definition: ${{ runner.temp }}/plugin-definition.json
           output: ${{ runner.temp }}/${{ env.PLUGIN_MANIFEST }}

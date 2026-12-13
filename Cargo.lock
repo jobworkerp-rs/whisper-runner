@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "candle-wrapper"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6440,7 +6440,7 @@ dependencies = [
 
 [[package]]
 name = "whisper-lib"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6484,7 +6484,7 @@ dependencies = [
 
 [[package]]
 name = "whisper-protobuf"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "prost",
  "prost-build",
@@ -6494,7 +6494,7 @@ dependencies = [
 
 [[package]]
 name = "whisper-runner"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "async-trait",
